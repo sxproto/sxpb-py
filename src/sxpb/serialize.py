@@ -182,35 +182,15 @@ def _format_atom(
     return s
 
 
-def _format_nest_string(s: str) -> str:
-    """Formats a string value for a nest field (after `""`)."""
-    if not s:
-        return ""  # empty string
+def _is_nest_phrase(s: str) -> bool:
+    return " " in s and _is_plain_string(s)
 
-    parts = s.split(" ")
-    tokens = []
 
-    for part in parts:
-        is_bare = _is_plain_string(part) and _has_bare_prefix(part)
-        token = part if is_bare else _quote_string(part)
-        tokens.append((token, is_bare))
-
-    if not tokens:
-        return ""
-
-    result = []
-    for i, (token, is_bare) in enumerate(tokens):
-        if i > 0:
-            prev_token, prev_is_bare = tokens[i - 1]
-            if prev_is_bare and is_bare:
-                # Implicit space
-                pass
-            else:
-                # Explicit space
-                result.append('" "')
-        result.append(token)
-
-    return " ".join(result)
+def _format_named_nest_leaf(key: object, value: str) -> str:
+    key_atom = _format_atom(key, is_key=True)
+    if _is_nest_phrase(value):
+        return f'({key_atom} "" {value})'
+    return f"({key_atom} {_format_atom(value, is_key=True)})"
 
 
 def _serialize_anonymous_nest_entry(
@@ -251,15 +231,10 @@ def _serialize_nest_body(nest: SxpbNest, indent: int, level: int) -> str:
             key = item
             if not key:
                 formatted_entry = '("" "")'
+            elif _is_nest_phrase(key):
+                formatted_entry = f'("" {key})'
             else:
-                key_has_spaces = " " in key
-                if key_has_spaces:
-                    # Use ("" key) syntax to allow bare words
-                    formatted_key = _format_nest_string(key)
-                    formatted_entry = f'("" {formatted_key})'
-                else:
-                    # Use simple bare key (quoted if special chars)
-                    formatted_entry = _format_atom(key, is_key=True)
+                formatted_entry = _format_atom(key, is_key=True)
 
         elif isinstance(item, SxpbNest):
             formatted_entry = _serialize_anonymous_nest_entry(item, indent, level, pad)
@@ -269,27 +244,12 @@ def _serialize_nest_body(nest: SxpbNest, indent: int, level: int) -> str:
             key, value = list(item.items())[0]
 
             if isinstance(value, SxpbNest):
-                # Check for single-string optimization
-                # Optimization: If sub-nest has 1 item K which is string.
-                # If K has spaces, output (key "" K).
-                # If K is simple, output (key K).
-
                 if key == "":
                     formatted_entry = _serialize_anonymous_nest_entry(
                         value, indent, level, pad
                     )
-
                 elif len(value) == 1 and isinstance(value[0], str):
-                    sub_key = value[0]
-                    if " " in sub_key:
-                        sub_key_fmt = _format_nest_string(sub_key)
-                        key_atom = _format_atom(key, is_key=True)
-                        formatted_entry = f'({key_atom} "" {sub_key_fmt})'
-                    else:
-                        # Simple sub-key. (key sub_key)
-                        key_atom = _format_atom(key, is_key=True)
-                        sub_key_atom = _format_atom(sub_key, is_key=True)
-                        formatted_entry = f"({key_atom} {sub_key_atom})"
+                    formatted_entry = _format_named_nest_leaf(key, value[0])
                 else:
                     # Recursive nest
                     key_atom = _format_atom(key, is_key=True)
@@ -304,10 +264,7 @@ def _serialize_nest_body(nest: SxpbNest, indent: int, level: int) -> str:
                     else:
                         formatted_entry = f"({key_atom} {body})"
             else:
-                # Should not happen given new parser logic, but fallback
-                val_str = _format_nest_string(str(value))
-                key_atom = _format_atom(key, is_key=True)
-                formatted_entry = f'({key_atom} "" {val_str})'
+                formatted_entry = _format_named_nest_leaf(key, str(value))
 
         parts.append(formatted_entry)
 

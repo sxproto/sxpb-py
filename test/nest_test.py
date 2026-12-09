@@ -94,6 +94,22 @@ def test_nest_roundtrip():
     assert loaded["my_nest"] == nest
 
 
+def test_nest_prose_prints_without_fragmented_quotes():
+    canonical = (
+        '("") (schedule "" the ferry leaves at 7 each morning) '
+        '(key1 "value with (parentheses)") (key2 "value with     excessive spaces")'
+    )
+    nest = parse.loads(canonical, precise=True)
+    assert nest == SxpbNest(
+        [
+            {"schedule": SxpbNest(["the ferry leaves at 7 each morning"])},
+            {"key1": SxpbNest(["value with (parentheses)"])},
+            {"key2": SxpbNest(["value with     excessive spaces"])},
+        ]
+    )
+    assert serialize.dumps(nest, indent=0) == canonical
+
+
 def test_formatting_rules():
     # 4 strings -> multiline
     nest = SxpbNest(["a", "b", "c", "d"])
