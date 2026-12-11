@@ -311,11 +311,11 @@ def _serialize_manyof_item(
 
 
 def _serialize_manyof_field(
-    key: str, value: SxpbMany, indent: int, level: int, pad: str
+    header: str, value: SxpbMany, indent: int, level: int, pad: str
 ) -> str:
     anonymous_kind = _validate_manyof_elements(value)
     if not value:
-        return f"{pad}(({key}))"
+        return f"{pad}({header})"
 
     parts = [
         _serialize_manyof_item(item, indent, level + 1, anonymous_kind=anonymous_kind)
@@ -324,29 +324,26 @@ def _serialize_manyof_field(
 
     if indent > 0:
         body = "\n".join(parts)
-        return f"{pad}(({key})\n{body}\n{pad})"
+        return f"{pad}({header}\n{body}\n{pad})"
     if indent == 0:
         body = " ".join(parts)
-        return f"(({key}) {body})"
+        return f"({header} {body})"
     body = _join_condensed(parts)
-    return f"(({key}){body})"
+    return f"({header}{body})"
 
 
 def _serialize_loneof_field(
     key: str, value: SxpbLone, indent: int, level: int, pad: str
 ) -> str:
     subkey, lone_value = list(value.items())[0]
-    subkey = _format_key(subkey)
-    body = _serialize_field_body(lone_value, indent, level)
-    if not body:
-        return f"{pad}(({key} {subkey}))"
-    if indent > 0:
-        return f"{pad}(({key} {subkey}){body})"
-    if indent == 0:
-        return f"(({key} {subkey}){body})"
+    header = f"({key} {_format_key(subkey)})"
+    if isinstance(lone_value, SxpbMany):
+        if not lone_value or not lone_value[0] or "" in lone_value[0]:
+            raise TypeError("A loneof manyof needs a named first item.")
+        header += "(())" if indent < 0 else " (())"
+        return _serialize_manyof_field(header, lone_value, indent, level, pad)
 
-    key_part = f"({_join_condensed([key, subkey])})"
-    return f"({_join_condensed([key_part, body])})"
+    return f"{pad}({header}{_serialize_field_body(lone_value, indent, level)})"
 
 
 def _serialize_field_body(value: Any, indent: int, level: int) -> str:
@@ -396,7 +393,7 @@ def _serialize_field(key: str, value: Any, indent: int, level: int) -> str:
     key = _format_key(key)
 
     if isinstance(value, SxpbMany):
-        return _serialize_manyof_field(key, value, indent, level, pad)
+        return _serialize_manyof_field(f"({key})", value, indent, level, pad)
     if isinstance(value, SxpbLone):
         return _serialize_loneof_field(key, value, indent, level, pad)
 

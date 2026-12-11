@@ -306,6 +306,25 @@ def test_loneof_array_option_serialization():
     )
 
 
+def test_loneof_manyof_preserves_repeated_names_and_anonymous_items():
+    source = "((choice route) (()) (walk 1) (walk 2) 3)"
+    data = sxpb.loads(source, precise=True)
+    for indent in (1, 0, -1):
+        printed = sxpb.dumps(data, indent=indent)
+        parsed = sxpb.loads(printed, precise=True)
+        assert isinstance(parsed, sxpb.Mesg)
+        assert isinstance(parsed["choice"], sxpb.Lone)
+        route = parsed["choice"]["route"]
+        assert isinstance(route, sxpb.Many)
+        assert route == [{"walk": 1}, {"walk": 2}, {"": 3}]
+
+
+def test_loneof_manyof_cannot_silently_become_an_array():
+    for items in [[], [sxpb.Lone({"": 1})]]:
+        with pytest.raises(TypeError):
+            sxpb.dumps({"choice": sxpb.Lone({"route": sxpb.Many(items)})})
+
+
 def test_condensed_loneof_message_roundtrip():
     data = {"fruit_as": sxpb.Lone({"banana": {"count": 5, "ripeness": 0.4}})}
     serialized = sxpb.dumps(data, indent=-1)

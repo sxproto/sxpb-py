@@ -10,9 +10,10 @@ discriminated_nest: NEST_DISCRIM nest_body
 discriminated_string: STRING_DISCRIM (ESCAPED_STRING | MULTILINE_STRING | PLAIN)*
 
 any_field: regular_field | loneof_field | manyof_field
-regular_field: "(" field_name (scalar_body | message_body | discriminated_array | discriminated_dict | discriminated_nest) ")"
-loneof_field:  "(" loneof_name (scalar_body | message_body | discriminated_array | discriminated_dict | discriminated_nest) ")"
-manyof_field: "(" ( field_name discriminated_manyof | "(" field_name ")" manyof_body ) ")"
+regular_field: "(" field_name field_body ")"
+loneof_field: "(" loneof_name field_body ")"
+?field_body: scalar_body | message_body | discriminated_array | discriminated_manyof | discriminated_dict | discriminated_nest
+manyof_field: "(" "(" field_name ")" manyof_body ")"
 append_field: "(" "(" "+." field_name+ ")" LIST_DISCRIM append_item* ")"
 
 field_name: BARE | NONEMPTY_ESCAPED_STRING

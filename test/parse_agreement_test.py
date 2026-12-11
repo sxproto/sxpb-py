@@ -35,6 +35,7 @@ VALID_SOURCES = [
     "(a (()) word 1. +true)",
     "(a ( ( ) ) 1 2)",
     "((kind option) (x 1))",
+    "((choice option) (()) (field 1) 2)",
     "((event words_chosen))",
     "((history) ((event words_chosen)))",
     "(table ((phase_as flip) (player p2)) (status PLAYING))",
