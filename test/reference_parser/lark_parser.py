@@ -6,7 +6,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Union
 
-from lark import Lark, Token, Transformer, v_args
+from lark import Lark, Transformer, v_args
 from lark.exceptions import LarkError
 
 from sxpb.exceptions import SxpbParseError
@@ -154,131 +154,52 @@ class ScalarAtom:
         return value
 
 
-def _normalize_scalar_list(items, *, kind):
-    """Reconcile scalar elements using the first element's literal kind."""
-    normalized = []
-    for item in items:
-        if not isinstance(item, ScalarAtom):
-            normalized.append(str(item) if isinstance(item, UnquotedString) else item)
-            continue
-        if kind == "string":
-            normalized.append(item.spelling)
-        elif kind == "number":
-            normalized.append(item.value)
-        elif isinstance(item.value, bool):
-            normalized.append(item.value)
-        elif (
+def _normalize_item(item, kind):
+    if kind == "string" and isinstance(item, ScalarAtom):
+        return item.spelling
+    incoming = _element_kind(item)
+    if kind == "bool" and incoming == "number":
+        if (
             isinstance(item.value, int)
             and not item.spelling.startswith("-")
             and item.value in (0, 1)
         ):
-            normalized.append(bool(item.value))
-        elif isinstance(item.value, int):
-            raise SxpbParseError(f"Line {item.line}: Expected a bool, not an int.")
-        else:
-            raise SxpbParseError(f"Line {item.line}: Unexpected literal type.")
-    return SxpbList(normalized)
+            return bool(item.value)
+        raise SxpbParseError(f"Line {item.line}: Expected a boolean.")
+    if incoming != kind:
+        raise SxpbParseError("Incompatible list element.")
+    if isinstance(item, ScalarAtom):
+        return item.value
+    return str(item) if isinstance(item, UnquotedString) else item
 
 
-def _as_manyof_element(item: Any) -> Any:
-    if isinstance(item, tuple):
-        return SxpbLone({item[0]: item[1]})
-    if isinstance(item, (SxpbLone, SxpbMany)):
-        return item
-    return SxpbLone({"": item})
+def _normalize_array(items, *, kind):
+    return SxpbList([_normalize_item(item, kind) for item in items])
 
 
 def _normalize_manyof_body(items, *, kind=None):
-    """Normalize only anonymous elements; named elements are transparent."""
-    if kind is None or kind == "message":
-        normalized_anonymous = iter(
-            item for item in items if not isinstance(item, tuple)
-        )
-    else:
-        anonymous = [item for item in items if not isinstance(item, tuple)]
-        normalized_anonymous = iter(_normalize_scalar_list(anonymous, kind=kind))
-
-    normalized = []
+    result = SxpbMany()
     for item in items:
-        if not isinstance(item, tuple):
-            item = next(normalized_anonymous)
-        normalized.append(_as_manyof_element(item))
-    return SxpbMany(normalized)
+        if isinstance(item, tuple):
+            name, value = item
+        else:
+            name, value = "", _normalize_item(item, kind)
+        result.append(SxpbLone({name: value}))
+    return result
 
 
-class _AppendElementNormalizer:
-    """Reconcile appended anonymous elements with an existing collection."""
-
-    def __init__(self, *, container: str) -> None:
-        self.container = container
-        self.kind: str | None = None
-        self.scalar_kind: str | None = None
-
-    @staticmethod
-    def _kinds(value):
-        if isinstance(value, (SxpbMesg, SxpbDict)):
-            return "message", None
-        if isinstance(value, str):
-            return "scalar", "string"
-        if isinstance(value, bool):
-            return "scalar", "bool"
-        if isinstance(value, (int, float)):
-            return "scalar", "number"
-        if isinstance(value, ScalarAtom):
-            scalar_kind = "bool" if value.spelling in ("+true", "+false") else "number"
-            return "scalar", scalar_kind
-        raise SxpbParseError("Unsupported append element.")
-
-    def seed(self, value) -> None:
-        self.kind, self.scalar_kind = self._kinds(value)
-
-    def _accept_kinds(self, kind, scalar_kind) -> None:
-        if self.kind is None:
-            self.kind = kind
-        elif self.kind != kind:
-            message = (
-                f"Unexpected message {self.container} element."
-                if kind == "message"
-                else "Unexpected literal type."
-            )
-            raise SxpbParseError(message)
-        if kind == "scalar":
-            if self.scalar_kind is None:
-                self.scalar_kind = scalar_kind
-            elif self.scalar_kind == "string":
-                pass
-            elif self.scalar_kind == "bool" and scalar_kind == "number":
-                pass
-            elif self.scalar_kind != scalar_kind:
-                raise SxpbParseError("Unexpected literal type.")
-
-    def normalize(self, value):
-        kind, scalar_kind = self._kinds(value)
-        if self.kind is None and isinstance(value, PlainString):
-            raise SxpbParseError("A bare word cannot begin with a reserved prefix.")
-        self._accept_kinds(kind, scalar_kind)
-        if kind == "message":
-            return value
-        if self.scalar_kind == "string":
-            if isinstance(value, ScalarAtom):
-                return value.spelling
-            return str(value) if isinstance(value, UnquotedString) else value
-        if self.scalar_kind == "number":
-            if isinstance(value, ScalarAtom) and not isinstance(value.value, bool):
-                return value.value
-            raise SxpbParseError("Unexpected literal type.")
-        if isinstance(value, ScalarAtom):
-            if isinstance(value.value, bool):
-                return value.value
-            if (
-                isinstance(value.value, int)
-                and not value.spelling.startswith("-")
-                and value.value in (0, 1)
-            ):
-                return bool(value.value)
-            if isinstance(value.value, int):
-                raise SxpbParseError("Expected a bool, not an int.")
-        raise SxpbParseError("Unexpected literal type.")
+def _element_kind(item):
+    if isinstance(item, ScalarAtom):
+        item = item.value
+    if isinstance(item, (SxpbMesg, SxpbDict)):
+        return "message"
+    if isinstance(item, str):
+        return "string"
+    if isinstance(item, bool):
+        return "bool"
+    if isinstance(item, (int, float)):
+        return "number"
+    raise SxpbParseError("Unsupported list item.")
 
 
 def _apply_append(message, operation):
@@ -292,33 +213,27 @@ def _apply_append(message, operation):
             raise SxpbParseError("Unknown append target.")
         target = target[key]
 
+    appended = _normalize_list(target, operation.items)
+    target.extend(appended)
+
+
+def _normalize_list(target, items):
     if not isinstance(target, SxpbMany) and type(target) is not SxpbList:
         raise SxpbParseError("Expected append target to be an array or manyof.")
 
-    normalizer = _AppendElementNormalizer(
-        container="manyof" if isinstance(target, SxpbMany) else "array"
-    )
-    if isinstance(target, SxpbMany):
-        for element in reversed(target):
-            if isinstance(element, SxpbLone) and len(element) == 1:
-                key, value = next(iter(element.items()))
-                if key == "":
-                    normalizer.seed(value)
-                    break
-        appended = [
-            _as_manyof_element(item)
-            if isinstance(item, tuple)
-            else _as_manyof_element(normalizer.normalize(item))
-            for item in operation.items
-        ]
+    manyof = isinstance(target, SxpbMany)
+    if manyof:
+        seed = next((entry[""] for entry in reversed(target) if "" in entry), None)
     else:
-        if target:
-            normalizer.seed(target[0])
-        if any(isinstance(item, tuple) for item in operation.items):
-            raise SxpbParseError("Array cannot hold fields.")
-        appended = [normalizer.normalize(item) for item in operation.items]
-
-    target.extend(appended)
+        seed = target[0] if target else None
+    if seed is None:
+        seed = next((item for item in items if not isinstance(item, tuple)), None)
+        if isinstance(seed, PlainString):
+            raise SxpbParseError("A bare word cannot begin with a reserved prefix.")
+    kind = _element_kind(seed) if seed is not None else None
+    if manyof:
+        return _normalize_manyof_body(items, kind=kind)
+    return _normalize_array(items, kind=kind)
 
 
 class SexpTransformer(Transformer):
@@ -328,22 +243,13 @@ class SexpTransformer(Transformer):
     def PLAIN(self, s):
         return PlainString(s.value)
 
-    def APPEND_ATOM(self, atom):
-        spelling = atom.value
-        if spelling in ("+true", "+false") or NUMBER.match(spelling):
-            return ScalarAtom(spelling, atom.line)
-        if BARE_ATOM.match(spelling):
-            return UnquotedString(spelling)
-        return PlainString(spelling)
-
     def SUBNEST_PLAIN_NAME(self, s):
         return str(s)
 
-    def BOOLEAN(self, token):
-        return ScalarAtom(token.value, token.line)
-
     def SIGNED_NUMBER(self, token):
         return ScalarAtom(token.value, token.line)
+
+    BOOLEAN = SIGNED_NUMBER
 
     def NONEMPTY_ESCAPED_STRING(self, s):
         return _decode_quoted_content(s.value[1:-1])
@@ -401,106 +307,48 @@ class SexpTransformer(Transformer):
             message[key] = val
         return message
 
-    def nonempty_message_body(self, fields):
-        return self.message_body(fields)
+    def APPEND_ATOM(self, atom):
+        spelling = atom.value
+        if spelling in ("+true", "+false") or NUMBER.match(spelling):
+            return ScalarAtom(spelling, atom.line)
+        if BARE_ATOM.match(spelling):
+            return UnquotedString(spelling)
+        return PlainString(spelling)
 
-    def message_item(self, items):
-        return items[0]
-
-    def append_item(self, items):
-        return items[0]
+    def list_payload(self, items):
+        return items[1:]
 
     def append_field(self, items):
-        discriminator_index = next(
-            i
-            for i, item in enumerate(items)
-            if isinstance(item, Token) and item.type == "LIST_DISCRIM"
-        )
-        return AppendOperation(
-            path=items[:discriminator_index],
-            items=items[discriminator_index + 1 :],
-        )
+        path, payload = items
+        return AppendOperation(path, payload)
 
-    @v_args(inline=True)
-    def start(self, body):
-        return body
+    def edit_path(self, items):
+        return items
 
-    def regular_field(self, items):
+    def any_field(self, items):
         key, value = items
         return key, value
 
     def loneof_field(self, items):
-        loneof_name, value = items
-        key, subkey = loneof_name
+        key, subkey, value = items
         return key, SxpbLone({subkey: value})
-
-    def manyof_field(self, items):
-        name, body = items
-        return name, body
-
-    def loneof_name(self, items):
-        return items
 
     def discriminated_dict(self, items):
         # items[0] is DICT_DISCRIM, items[1] is message_body
         return SxpbDict(items[1])
 
     def discriminated_manyof(self, items):
-        # The required first named element establishes the manyof but does not
-        # participate in anonymous element-kind reconciliation.
-        start_idx = 0
-        if items and isinstance(items[0], Token) and items[0].type == "LIST_DISCRIM":
-            start_idx = 1
-        first_item = _as_manyof_element(items[start_idx])
-        body = items[start_idx + 1]
-        return SxpbMany([first_item, *body])
+        _, (name, value), body = items
+        return SxpbMany([SxpbLone({name: value}), *body])
+
+    def list_body(self, items):
+        return _normalize_list(SxpbList(), items)
 
     def manyof_body(self, items):
-        return items[0]
+        return _normalize_list(SxpbMany(), items)
 
-    def named_manyof_body(self, items):
-        return _normalize_manyof_body(items)
-
-    def message_manyof_item(self, items):
-        return items[0]
-
-    def message_manyof_tail(self, items):
-        return items[0]
-
-    def string_manyof_tail(self, items):
-        return items[0]
-
-    def number_manyof_tail(self, items):
-        return items[0]
-
-    def boolean_manyof_tail(self, items):
-        return items[0]
-
-    def message_manyof_body(self, items):
-        return _normalize_manyof_body(items, kind="message")
-
-    def string_manyof_body(self, items):
-        return _normalize_manyof_body(items, kind="string")
-
-    def number_manyof_body(self, items):
-        return _normalize_manyof_body(items, kind="number")
-
-    def boolean_manyof_body(self, items):
-        return _normalize_manyof_body(items, kind="bool")
-
-    def any_field(self, items):
-        return items[0]
-
-    def empty_message(self, _):
-        return SxpbMesg()
-
-    def anonymous_discriminated_message(self, items):
-        # items: [empty_message_result, message_body_result] -> [{}, dict]
-        return items[1]
-
-    def message_array_body(self, items):
-        # items: list of dicts (from empty_message or anonymous_discriminated_message)
-        return SxpbList(items)
+    def anonymous_message(self, items):
+        return self.message_body(items[1:])
 
     def discriminated_string(self, items):
         # items[0] is STRING_DISCRIM (marker)
@@ -510,29 +358,8 @@ class SexpTransformer(Transformer):
     def anonymous_discriminated_string(self, items):
         return self.string_body(items[1:])
 
-    def string_array_starter(self, items):
-        return items[0]
-
-    def string_array_item(self, items):
-        return items[0]
-
-    def string_array_body(self, items):
-        return _normalize_scalar_list(items, kind="string")
-
-    def number_array_body(self, items):
-        return _normalize_scalar_list(items, kind="number")
-
-    def boolean_array_body(self, items):
-        return _normalize_scalar_list(items, kind="bool")
-
-    def discriminated_array(self, items):
-        # items[0] is LIST_DISCRIM, items[1] is array_body result
+    def discriminated_list(self, items):
         return items[1]
-
-    def array_body(self, items):
-        if items and isinstance(items[0], SxpbList):
-            return items[0]
-        return SxpbList(items)
 
     def discriminated_nest(self, items):
         # items: [NEST_DISCRIM, nest_body]
@@ -543,12 +370,6 @@ class SexpTransformer(Transformer):
 
     def nonempty_nest_body(self, items):
         return SxpbNest(items)
-
-    def nest_item(self, items):
-        return items[0]
-
-    def nonempty_nest_item(self, items):
-        return items[0]
 
     @v_args(inline=True)
     def nest_leaf(self, leaf: str) -> str:
@@ -566,10 +387,7 @@ class SexpTransformer(Transformer):
         return SxpbNest(items)
 
     def anonymous_discriminated_nest(self, items):
-        # items: [NEST_DISCRIM, nest_body]
-        # Wrap the list returned by nest_body in SxpbNest
-        # Return as SxpbLone with empty key to match JSON representation and handle serialization
-        return SxpbLone({"": SxpbNest(items[-1])})
+        return SxpbLone({"": items[-1]})
 
     def discriminated_string_nest_subfield(self, items):
         # items: [subnest_name, discriminated_string]

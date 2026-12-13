@@ -1,90 +1,79 @@
-?start: message_body | discriminated_array | discriminated_dict | discriminated_manyof | discriminated_nest
+?start: message_body | discriminated_dict | discriminated_list
+      | discriminated_manyof | discriminated_nest
 
 message_body: message_item*
-nonempty_message_body: message_item+
-message_item: any_field | append_field
-discriminated_array: LIST_DISCRIM array_body
-discriminated_dict: DICT_DISCRIM message_body
-discriminated_manyof: LIST_DISCRIM any_field manyof_body
-discriminated_nest: NEST_DISCRIM nest_body
-discriminated_string: STRING_DISCRIM (ESCAPED_STRING | MULTILINE_STRING | PLAIN)*
+?message_item: any_field | append_field
 
-any_field: regular_field | loneof_field | manyof_field
-regular_field: "(" field_name field_body ")"
-loneof_field: "(" loneof_name field_body ")"
-?field_body: scalar_body | message_body | discriminated_array | discriminated_manyof | discriminated_dict | discriminated_nest
-manyof_field: "(" "(" field_name ")" manyof_body ")"
-append_field: "(" "(" "+." field_name+ ")" LIST_DISCRIM append_item* ")"
-
+any_field: "(" field_name field_body ")"
+         | "(" "(" field_name ")" manyof_body ")"
+         | "(" "(" field_name field_name ")" field_body ")" -> loneof_field
 field_name: BARE | NONEMPTY_ESCAPED_STRING
+?field_body: scalar_body | start
+
 scalar_body: SIGNED_NUMBER | BOOLEAN | string_body
 string_body: (ESCAPED_STRING | MULTILINE_STRING | BARE) (ESCAPED_STRING | MULTILINE_STRING | PLAIN)*
+discriminated_string: STRING_DISCRIM (ESCAPED_STRING | MULTILINE_STRING | PLAIN)*
 
-array_body: message_array_body | string_array_body | number_array_body | boolean_array_body
-message_array_body: (empty_message | anonymous_discriminated_message)*
-empty_message: DICT_DISCRIM
-anonymous_discriminated_message: "(" DICT_DISCRIM nonempty_message_body ")"
-string_array_body: string_array_starter string_array_item*
-string_array_starter: ESCAPED_STRING | MULTILINE_STRING | BARE | anonymous_discriminated_string
-string_array_item: ESCAPED_STRING | MULTILINE_STRING | PLAIN | anonymous_discriminated_string
-number_array_body: SIGNED_NUMBER+
-boolean_array_body: BOOLEAN (BOOLEAN | SIGNED_NUMBER)*
+discriminated_dict: DICT_DISCRIM message_body
+discriminated_list: LIST_DISCRIM list_body
+discriminated_manyof: LIST_DISCRIM any_field manyof_body
+discriminated_nest: NEST_DISCRIM nest_body
+
+# The first anonymous list item sets the kind. Named fields do not count.
+list_body: anonymous_message*
+         | (quoted_item | BARE) (quoted_item | PLAIN)*
+         | SIGNED_NUMBER+
+         | BOOLEAN (BOOLEAN | SIGNED_NUMBER)*
+
+manyof_body: any_field*
+           | any_field* anonymous_message (any_field | anonymous_message)*
+           | any_field* (quoted_item | BARE) (any_field | quoted_item | PLAIN)*
+           | any_field* SIGNED_NUMBER (any_field | SIGNED_NUMBER)*
+           | any_field* BOOLEAN (any_field | BOOLEAN | SIGNED_NUMBER)*
+
+anonymous_message: DICT_DISCRIM | "(" DICT_DISCRIM message_item+ ")"
+?quoted_item: ESCAPED_STRING | MULTILINE_STRING | anonymous_discriminated_string
 anonymous_discriminated_string: "(" STRING_DISCRIM (ESCAPED_STRING | MULTILINE_STRING | PLAIN)+ ")"
 
-loneof_name: "(" field_name field_name ")"
-
-manyof_body: named_manyof_body
-           | message_manyof_body
-           | string_manyof_body
-           | number_manyof_body
-           | boolean_manyof_body
-named_manyof_body: any_field*
-message_manyof_body: any_field* message_manyof_item message_manyof_tail*
-message_manyof_tail: any_field | message_manyof_item
-message_manyof_item: empty_message | anonymous_discriminated_message
-string_manyof_body: any_field* string_array_starter string_manyof_tail*
-string_manyof_tail: any_field | string_array_item
-number_manyof_body: any_field* SIGNED_NUMBER number_manyof_tail*
-number_manyof_tail: any_field | SIGNED_NUMBER
-boolean_manyof_body: any_field* BOOLEAN boolean_manyof_tail*
-boolean_manyof_tail: any_field | BOOLEAN | SIGNED_NUMBER
-
 nest_body: nest_item*
-nest_item: nonempty_nest_item | EMPTY_STRING
-nonempty_nest_item: nest_leaf | nest_subfield | discriminated_string_nest_subfield | anonymous_discriminated_string | anonymous_discriminated_nest
+nonempty_nest_body: nest_item+
+?nest_item: nonempty_nest_item | EMPTY_STRING
+?nonempty_nest_item: nest_leaf | nest_subfield | discriminated_string_nest_subfield
+                   | anonymous_discriminated_string | anonymous_discriminated_nest
 nest_leaf: PLAIN | NONEMPTY_ESCAPED_STRING | MULTILINE_STRING
+subnest_name: SUBNEST_PLAIN_NAME | NONEMPTY_ESCAPED_STRING | MULTILINE_STRING
 nest_subfield: "(" subnest_name (implicit_subnest_body | NEST_DISCRIM nest_body) ")"
 implicit_subnest_body: (nonempty_nest_item nest_item*)?
 discriminated_string_nest_subfield: "(" subnest_name discriminated_string ")"
-subnest_name: SUBNEST_PLAIN_NAME | NONEMPTY_ESCAPED_STRING | MULTILINE_STRING
 anonymous_discriminated_nest: "(" STRING_DISCRIM NEST_DISCRIM nest_body ")"
-                             | "(" NEST_DISCRIM nonempty_nest_body ")"
-nonempty_nest_body: nest_item+
+                            | "(" NEST_DISCRIM nonempty_nest_body ")"
 
-append_item: any_field
-           | empty_message
-           | anonymous_discriminated_message
-           | anonymous_discriminated_string
-           | ESCAPED_STRING
-           | MULTILINE_STRING
-           | APPEND_ATOM
+append_field: "(" "(" "+." edit_path ")" list_payload ")"
+edit_path: field_name+
+list_payload: LIST_DISCRIM append_item*
+?append_item: any_field | anonymous_message | quoted_item | APPEND_ATOM
 
 # Type discriminators: (), (()), (""), ""
-# We tolerate accidental blank space but not comments.
+# We tolerate unconventional blank space but not comments.
 DICT_DISCRIM: "(" WS? ")"
 LIST_DISCRIM: "(" WS? DICT_DISCRIM WS? ")"
 NEST_DISCRIM: "(" WS? STRING_DISCRIM WS? ")"
-STRING_DISCRIM: /""(?!")/
+STRING_DISCRIM: EMPTY_STRING
 
-# Literals end at an atom boundary: (?![^ \t\n\v\f\r;"()])
-BOOLEAN: /(?:\+true|\+false)(?![^ \t\n\v\f\r;"()])/
-SIGNED_NUMBER: /[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?(?![^ \t\n\v\f\r;"()])/
-# Keep this prefix logic in parity with Fildesh's has_sxpb_bare_prefix().
-BARE: /(--[^ \t\n\v\f\r;"()]*|\.\.[^ \t\n\v\f\r;"()]*|[-.]?[^-+.0123456789 \t\n\v\f\r;"()][^ \t\n\v\f\r;"()]*|-(?![^ \t\n\v\f\r;"()])|\.(?![^ \t\n\v\f\r;"()]))/
 PLAIN: /[^ \t\n\v\f\r;"()]+/
-APPEND_ATOM: /[^ \t\n\v\f\r;"()]+/
+APPEND_ATOM: PLAIN
+ATOM_END: /(?=[ \t\n\v\f\r;"()]|$)/
+
+BOOLEAN: ("+true" | "+false") ATOM_END
+SIGNED_NUMBER: /[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?/ ATOM_END
+
+# Keep this prefix logic in parity with Fildesh's has_sxpb_bare_prefix().
+BARE: ("--" | "..") PLAIN?
+    | /[-.]?[^-+.0123456789 \t\n\v\f\r;"()]/ PLAIN?
+    | ("-" | ".") ATOM_END
+
 # Keep this prefix logic the complement of Fildesh's has_sxpb_special_prefix().
-SUBNEST_PLAIN_NAME: /(?!\+|-[+.]|\.[+-])[^ \t\n\v\f\r;"()]+/
+SUBNEST_PLAIN_NAME: /(?!\+|-[+.]|\.[+-])/ PLAIN
 
 EMPTY_STRING: /""(?!")/
 NONEMPTY_ESCAPED_STRING: /"(\\(.|\n)|[^"\\])+"/
