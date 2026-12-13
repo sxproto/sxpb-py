@@ -319,10 +319,13 @@ def test_loneof_manyof_preserves_repeated_names_and_anonymous_items():
         assert route == [{"walk": 1}, {"walk": 2}, {"": 3}]
 
 
-def test_loneof_manyof_cannot_silently_become_an_array():
-    for items in [[], [sxpb.Lone({"": 1})]]:
-        with pytest.raises(TypeError):
-            sxpb.dumps({"choice": sxpb.Lone({"route": sxpb.Many(items)})})
+def test_loneof_manyof_uses_the_top_level_first_item_rule():
+    route = sxpb.Many()
+    data = {"choice": sxpb.Lone({"route": route})}
+    assert sxpb.dumps(data, indent=0) == "((choice route) (()))"
+    route.extend([sxpb.Lone({"": 1}), sxpb.Lone({"": 2})])
+    assert sxpb.dumps(data, indent=0) == "((choice route) (()) (value 1) 2)"
+    assert sxpb.dumps({"route": route}, indent=0) == "((route) 1 2)"
 
 
 def test_condensed_loneof_message_roundtrip():

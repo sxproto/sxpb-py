@@ -34,20 +34,9 @@ def dumps(obj: Any, indent: int = 1) -> str:
         return _serialize_message_body(obj, indent, 0)
 
     if isinstance(obj, SxpbMany):
-        # Top-level ManyOf
-        anonymous_kind = _validate_manyof_elements(obj)
-        if not obj:
+        parts = _manyof_parts(obj, indent, 0, name_first=True)
+        if not parts:
             return "(())"
-        parts = [
-            _serialize_manyof_item(
-                item,
-                indent,
-                0,
-                name_anonymous=index == 0,
-                anonymous_kind=anonymous_kind,
-            )
-            for index, item in enumerate(obj)
-        ]
 
         if indent > 0:
             return "(())\n" + "\n".join(parts)
@@ -310,17 +299,27 @@ def _serialize_manyof_item(
     return _serialize_message_body(item, indent, level)
 
 
-def _serialize_manyof_field(
-    header: str, value: SxpbMany, indent: int, level: int, pad: str
-) -> str:
+def _manyof_parts(
+    value: SxpbMany, indent: int, level: int, *, name_first: bool
+) -> list[str]:
     anonymous_kind = _validate_manyof_elements(value)
-    if not value:
-        return f"{pad}({header})"
-
-    parts = [
-        _serialize_manyof_item(item, indent, level + 1, anonymous_kind=anonymous_kind)
-        for item in value
+    return [
+        _serialize_manyof_item(
+            item,
+            indent,
+            level,
+            name_anonymous=name_first and index == 0,
+            anonymous_kind=anonymous_kind,
+        )
+        for index, item in enumerate(value)
     ]
+
+
+def _serialize_manyof_field(
+    header: str, parts: list[str], indent: int, pad: str
+) -> str:
+    if not parts:
+        return f"{pad}({header})"
 
     if indent > 0:
         body = "\n".join(parts)
@@ -338,10 +337,9 @@ def _serialize_loneof_field(
     subkey, lone_value = list(value.items())[0]
     header = f"({key} {_format_key(subkey)})"
     if isinstance(lone_value, SxpbMany):
-        if not lone_value or not lone_value[0] or "" in lone_value[0]:
-            raise TypeError("A loneof manyof needs a named first item.")
         header += "(())" if indent < 0 else " (())"
-        return _serialize_manyof_field(header, lone_value, indent, level, pad)
+        parts = _manyof_parts(lone_value, indent, level + 1, name_first=True)
+        return _serialize_manyof_field(header, parts, indent, pad)
 
     return f"{pad}({header}{_serialize_field_body(lone_value, indent, level)})"
 
@@ -393,7 +391,8 @@ def _serialize_field(key: str, value: Any, indent: int, level: int) -> str:
     key = _format_key(key)
 
     if isinstance(value, SxpbMany):
-        return _serialize_manyof_field(f"({key})", value, indent, level, pad)
+        parts = _manyof_parts(value, indent, level + 1, name_first=False)
+        return _serialize_manyof_field(f"({key})", parts, indent, pad)
     if isinstance(value, SxpbLone):
         return _serialize_loneof_field(key, value, indent, level, pad)
 
