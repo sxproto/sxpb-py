@@ -259,6 +259,16 @@ def test_comment_between_field_and_discriminator_moves_after_discriminator():
     assert format_sxpb(source) == expected
 
 
+@pytest.mark.parametrize(
+    "source",
+    ["(; seed\n a\r1\n)", "(a ; seed\n (()) 1\n)", "(a ; seed\n (())\r1\n)"],
+)
+def test_moving_comment_does_not_hide_the_next_value(source):
+    formatted = format_sxpb(source)
+    assert sxpb.loads(formatted) == sxpb.loads(source)
+    assert format_sxpb(formatted) == formatted
+
+
 def test_same_line_comment_gets_at_least_one_space():
     source = """(a one); inserted
 (b two) ; preserved
@@ -334,6 +344,16 @@ def test_physical_newlines_in_quoted_strings_become_true_multiline_strings(
     assert sxpb.loads(source, precise=True) == {"value": decoded}
     assert sxpb.loads(formatted, precise=True) == sxpb.loads(source, precise=True)
     assert format_sxpb(formatted) == formatted
+
+
+def test_multiline_names_paths_and_final_quotes_remain_parseable():
+    source = '("a\nb" (()))((+. "a\nb") (()) "ends\nhere\\"")'
+    assert sxpb.loads(format_sxpb(source)) == {"a\nb": ['ends\nhere"']}
+
+
+def test_bare_carriage_return_is_not_a_string_continuation():
+    source = '(x "a\rb")'
+    assert sxpb.loads(format_sxpb(source)) == {"x": "ab"}
 
 
 def test_escaped_newline_stays_in_ordinary_quoted_string():

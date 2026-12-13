@@ -135,9 +135,7 @@ def _move_first_item_before_comments(tokens: list[_Token]) -> None:
         if saw_comment and j < len(tokens):
             first_item = tokens.pop(j)
             following_starts_line = (
-                j < len(tokens)
-                and tokens[j].kind == "WS"
-                and _NEWLINE_RE.search(tokens[j].text)
+                j < len(tokens) and tokens[j].kind == "WS" and "\n" in tokens[j].text
             )
             if following_starts_line and j - 1 > i and tokens[j - 1].kind == "WS":
                 del tokens[j - 1]
@@ -152,12 +150,23 @@ def _remove_whitespace_after_open(tokens: list[_Token]) -> None:
 
 
 def _canonicalize_multiline_quoted_strings(tokens: list[_Token]) -> None:
+    # A field name, loneof header or edit path must stay ordinary-quoted.
+    previous = None
+    header = False
     for token in tokens:
-        if token.kind != "STRING":
+        if token.kind in {"WS", "COMMENT"}:
+            continue
+        at_head = previous == "LPAR"
+        previous = token.kind
+        if token.kind == "LPAR":
+            header = at_head
+        elif token.kind == "RPAR":
+            header = False
+        if token.kind != "STRING" or at_head or header:
             continue
         content = token.text[1:-1]
-        newline = _NEWLINE_RE.search(content)
-        if newline is None:
+        newline = re.search(r"\r?\n", content)
+        if newline is None or content.endswith('"'):
             continue
         token.kind = "MULTILINE_STRING"
         token.text = f'"""\\{newline.group(0)}{content}"""'
@@ -231,13 +240,17 @@ def _join_field_discriminators(tokens: list[_Token]) -> None:
             i += 1
             continue
 
-        kept_trivia = trivia
-        if has_comment and kept_trivia and kept_trivia[-1].kind == "WS":
-            kept_trivia = kept_trivia[:-1]
-        elif not has_comment:
-            kept_trivia = []
-
         last = discriminator[-1]
+        kept_trivia = trivia if has_comment else []
+        if (
+            kept_trivia
+            and kept_trivia[-1].kind == "WS"
+            and last + 1 < len(tokens)
+            and tokens[last + 1].kind == "WS"
+            and "\n" in tokens[last + 1].text
+        ):
+            kept_trivia = kept_trivia[:-1]
+
         compact_discriminator = [
             token
             for token in tokens[discriminator_start : last + 1]
