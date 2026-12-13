@@ -2,10 +2,10 @@
       | discriminated_manyof | discriminated_nest
 
 message_body: message_item*
-?message_item: any_field | arithmetic_field | append_field | delete_field | assign_field
+?message_item: any_field | edit
 
 any_field: "(" field_name field_body ")"
-         | "(" "(" field_name ")" manyof_body ")"
+         | "(" "(" field_name ")" manyof_body (edit append_items)* ")"
          | "(" "(" field_name field_name ")" field_body ")" -> loneof_field
 field_name: BARE | NONEMPTY_ESCAPED_STRING
 ?field_body: scalar_body | start
@@ -15,8 +15,9 @@ string_body: (ESCAPED_STRING | MULTILINE_STRING | BARE) (ESCAPED_STRING | MULTIL
 discriminated_string: STRING_DISCRIM (ESCAPED_STRING | MULTILINE_STRING | PLAIN)*
 
 discriminated_dict: DICT_DISCRIM message_body
-discriminated_list: LIST_DISCRIM list_body
-discriminated_manyof: LIST_DISCRIM any_field manyof_body
+# After an edit, the resulting list determines which items may follow.
+discriminated_list: LIST_DISCRIM list_body (edit append_items)*
+discriminated_manyof: LIST_DISCRIM any_field manyof_body (edit append_items)*
 discriminated_nest: NEST_DISCRIM nest_body
 
 # The first anonymous list item sets the kind. Named fields do not count.
@@ -35,28 +36,32 @@ anonymous_message: DICT_DISCRIM | "(" DICT_DISCRIM message_item+ ")"
 ?quoted_item: ESCAPED_STRING | MULTILINE_STRING | anonymous_discriminated_string
 anonymous_discriminated_string: "(" STRING_DISCRIM (ESCAPED_STRING | MULTILINE_STRING | PLAIN)+ ")"
 
-nest_body: nest_item*
-nonempty_nest_body: nest_item+
+nest_body: nest_entry*
+nonempty_nest_body: nest_entry+
+?nest_entry: nest_item | edit
 ?nest_item: nonempty_nest_item | EMPTY_STRING
 ?nonempty_nest_item: nest_leaf | nest_subfield | discriminated_string_nest_subfield
                    | anonymous_discriminated_string | anonymous_discriminated_nest
 nest_leaf: PLAIN | NONEMPTY_ESCAPED_STRING | MULTILINE_STRING
 subnest_name: SUBNEST_PLAIN_NAME | NONEMPTY_ESCAPED_STRING | MULTILINE_STRING
 nest_subfield: "(" subnest_name (implicit_subnest_body | NEST_DISCRIM nest_body) ")"
-implicit_subnest_body: (nonempty_nest_item nest_item*)?
+implicit_subnest_body: (nonempty_nest_item nest_entry*)?
 discriminated_string_nest_subfield: "(" subnest_name discriminated_string ")"
 anonymous_discriminated_nest: "(" STRING_DISCRIM NEST_DISCRIM nest_body ")"
                             | "(" NEST_DISCRIM nonempty_nest_body ")"
 
 # Editing: +., -., +-
+?edit: arithmetic_field | append_field | delete_field | assign_field
 arithmetic_field: "(" "(" (ADD_OP | SUB_OP) keypath ")" SIGNED_NUMBER ")"
-append_field: "(" "(" ADD_OP keypath ")" (field_payload | list_payload | discriminated_nest) ")"
+append_field: "(" "(" ADD_OP keypath ")" (field_payload | list_payload | nest_payload) ")"
 delete_field: "(" "(" SUB_OP keypath ")" ")"
 assign_field: "(" "(" ASSIGN_OP keypath ")" assign_payload ")"
 keypath: (field_name | EDIT_INDEX)+
 
 field_payload: DICT_DISCRIM? message_item*
-list_payload: LIST_DISCRIM append_item*
+nest_payload: NEST_DISCRIM nest_entry*
+list_payload: LIST_DISCRIM append_items (edit append_items)*
+append_items: append_item*
 ?append_item: any_field | anonymous_message | quoted_item | APPEND_ATOM
 assign_payload: (PLAIN | MULTILINE_STRING | ESCAPED_STRING | "(" assign_payload ")")*
 

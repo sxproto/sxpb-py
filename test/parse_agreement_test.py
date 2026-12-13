@@ -63,6 +63,16 @@ INVALID_SOURCES = [
     r'(x "\ud800")',
     "(a (()))((+. a) (()) (();comment\n))",
     '(n ("") ("";comment\n))',
+    "(()) (k 1) ((-. k))",
+    "(()) (k 1) ((-. +1))",
+    '(()) (k 1) 2 ((+- +1) "two")',
+    "(()) 1 2 ((-. +0)) (k 2)",
+    '("") (tag a) (tag b) ((-. tag))',
+    '("") (tag a) ((+- tag) ("") b) ((-. +1))',
+    '("") (tag a) ((+- tag) ("") ((-. +0)))',
+    '(n ("") (tag a) ((-. missing)))',
+    "(a (()) 1) ((+- a) (()) ((-. +0)))",
+    "((a) (x 1) ((-. x)))",
     "(missing right parenthesis",
     "(extra right parenthesis))",
     '("" value)',
@@ -641,7 +651,7 @@ def test_invalid_collection_edits_fail_parse(parse_module, source):
         "(a (()) 1)((+. a) (()) +true)",
         "(a (()) ())((+. a) (()) 1)",
         "(a (()) 1)((+. a) (()) ())",
-        "(a (()))((+. a) (()) (named 1))",
+        "(a (()) 1)((+. a) (()) (named 1))",
         "((m) 1)((+. m) (()) +true)",
         "((m) ())((+. m) (()) 1)",
         "((m))((+. m) (()) (()))",
@@ -713,7 +723,7 @@ def test_index_deletion_uses_current_zero_based_positions(parse_module):
         "(items (()) trinket)((-. items +0.0))",
         "(items (key trinket))((-. items +0))",
     ],
-    ids=["out-of-range", "not-an-index", "not-an-array-or-nest"],
+    ids=["out-of-range", "not-an-index", "not-indexable"],
 )
 @pytest.mark.parametrize(
     "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
@@ -753,6 +763,88 @@ def test_edits_descend_into_array_messages(parse_module):
             {"stats": {"mana": 20}, "+0": 3},
         ]
     }
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "() ((events) (hit (hp 3)) (hit (hp 5))) ((+. events +1 hp) 2)",
+            "() ((events) (hit (hp 3)) (hit (hp 7)))",
+        ),
+        (
+            "(()) (() (hp 3)) ((+. +0 hp) 2) (() (hp 7)) ((-. +1))",
+            "(()) (() (hp 5))",
+        ),
+        (
+            "(()) word ((-. +0)) 001 2 ((+. +0) 3)",
+            "(()) 4 2",
+        ),
+        (
+            "(a (())) ((+. a) (()) (hit 1) (hit 2) word 007) ((+. a +1) 3)",
+            '(a (()) (hit 1) (hit 5) word "007")',
+        ),
+        (
+            "(()) 1 ((-. +0)) (k 2) ((+. +0) 3)",
+            "(()) (k 5)",
+        ),
+        (
+            "(a (()) 1 2 ((-. +0)) 3) (b (()) (x 1) ((+. +0) 2)) "
+            "((c) (x 1) 2 ((-. +0)) ((+. +0) 3))",
+            "(a (()) 2 3) ((b) (x 3)) ((c) 5)",
+        ),
+        (
+            '(n ("") (tag a b ((-. +0))) (old x) ((-. old)) (("") a ((-. +0))))',
+            '(n ("") (tag b) ("" ("")))',
+        ),
+        (
+            '(n ("") (tag a)) ((+. n) ("") ((-. tag)) (new x)) '
+            "(a (()) 1) ((+. a) (()) ((-. +0)) (x 2) ((+. +0) 3))",
+            '(n ("") (new x)) ((a) (x 5))',
+        ),
+        (
+            "(a (()) 1) ((+- a) (()) 2 3 ((-. +0))) "
+            '(n ("") old) ((+- n) ("") new ((+- +0) done))',
+            '(a (()) 3) (n ("") done)',
+        ),
+        (
+            "(()) (hit 1) 10 (hit 2) ((-. +1)) ((+. +1) 3) "
+            "((+- +0) 9) word 007 ((+- +2) +true)",
+            '(()) (hit 9) (hit 5) "+true" "007"',
+        ),
+        (
+            "(()) (k (()) 1) ((+. +0) (()) 2) ((+- +0 +1) 3)",
+            "(()) (k (()) 1 3)",
+        ),
+        (
+            '("") "" (gate north) (gate south) ((-. +1)) ((+- gate) ("") west) '
+            '(road dusty) ((+. gate) ("") "late shift") ((+- +2 +0) 007)',
+            '("") "" (gate west "late shift") (road 007)',
+        ),
+    ],
+    ids=[
+        "dict-manyof",
+        "array-message",
+        "retype-empty",
+        "empty-array-to-manyof",
+        "emptied-root-to-manyof",
+        "nested-lists",
+        "nested-nests",
+        "relative-append",
+        "relative-replacement",
+        "manyof-slots",
+        "manyof-list",
+        "nest",
+    ],
+)
+def test_collection_edits(parse_module, source, expected):
+    result = parse_module.loads(source, precise=True)
+    assert _type_snapshot(result) == _type_snapshot(
+        hand_parse.loads(expected, precise=True)
+    )
 
 
 @pytest.mark.parametrize(

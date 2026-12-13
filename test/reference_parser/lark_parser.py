@@ -242,8 +242,8 @@ def _element_kind(item):
 
 def _resolve_edit_key(parent, step):
     if isinstance(step, int):
-        if not isinstance(parent, SxpbList):
-            raise SxpbParseError("Expected an array or nest for an index.")
+        if not isinstance(parent, (SxpbList, SxpbMany)):
+            raise SxpbParseError("Expected an array, manyof, or nest for an index.")
         if step >= len(parent):
             raise SxpbParseError("Index out of range.")
         return step
@@ -258,7 +258,7 @@ def _resolve_edit_key(parent, step):
 
 def _edit_slot_value(parent, key):
     item = parent[key]
-    if isinstance(parent, SxpbNest) and isinstance(item, SxpbLone):
+    if isinstance(parent, (SxpbNest, SxpbMany)) and isinstance(item, SxpbLone):
         return next(iter(item.values()))
     return item
 
@@ -276,33 +276,6 @@ def _subnest_index(nest, key):
     if len(matches) != 1:
         raise SxpbParseError("Expected exactly one matching subnest.")
     return matches[0]
-
-
-def _apply_assignment(parent, key, operation):
-    def parse_as(rule):
-        return _parse(operation.source, rule)
-
-    step = operation.keypath[-1]
-    target = _edit_slot_value(parent, key)
-    if isinstance(parent, SxpbNest):
-        if isinstance(step, int):
-            parent[key] = parse_as("nest_item")
-        else:
-            parent[key][step] = parse_as("discriminated_nest")
-    elif isinstance(target, SxpbMesg):
-        parent[key] = parse_as("message_body")
-    elif isinstance(parent, SxpbList):
-        parent[key] = _normalize_item(parse_as("append_item"), _element_kind(target))
-    elif isinstance(target, SxpbDict):
-        parent[key] = parse_as("discriminated_dict")
-    elif isinstance(target, SxpbNest):
-        parent[key] = parse_as("discriminated_nest")
-    elif isinstance(target, (SxpbList, SxpbMany)):
-        parent[key] = _normalize_list(type(target)(), parse_as("list_payload"))
-    elif isinstance(target, SxpbLone):
-        raise SxpbParseError("Cannot assign a loneof directly.")
-    else:
-        parent[key] = parse_as("scalar_body")
 
 
 def _apply_arithmetic(parent, key, operation):
@@ -340,6 +313,19 @@ def _normalize_list(target, items):
     if manyof:
         return _normalize_manyof_body(items, kind=kind)
     return _normalize_array(items, kind=kind)
+
+
+def _append_items(target, items):
+    if (
+        type(target) is SxpbList
+        and not target
+        and items
+        and isinstance(items[0], tuple)
+    ):
+        target = SxpbMany()
+    normalized = _normalize_list(target, items)
+    target.extend(normalized)
+    return target
 
 
 class SexpTransformer(Transformer):
@@ -417,28 +403,84 @@ class SexpTransformer(Transformer):
                 message[key] = val
                 continue
 
-            parent, key = _resolve_edit_slot(message, field.keypath)
-            if isinstance(field, AppendOperation):
-                self._apply_append(_edit_slot_value(parent, key), field.payload)
-            elif isinstance(field, DeleteOperation):
-                del parent[key]
-            elif isinstance(field, ArithmeticOperation):
-                _apply_arithmetic(parent, key, field)
-            elif isinstance(field, AssignmentOperation):
-                _apply_assignment(parent, key, field)
+            self._apply_edit(message, field)
+
+    def _apply_edit(self, root, edit):
+        parent, key = _resolve_edit_slot(root, edit.keypath)
+        if isinstance(edit, DeleteOperation):
+            del parent[key]
+            return
+        if isinstance(parent, SxpbMany):
+            parent = parent[key]
+            key = next(iter(parent))
+        if isinstance(edit, AppendOperation):
+            target = _edit_slot_value(parent, key)
+            result = self._apply_append(target, edit.payload)
+            if result is not target:
+                parent[key] = result
+        elif isinstance(edit, ArithmeticOperation):
+            _apply_arithmetic(parent, key, edit)
+        elif isinstance(edit, AssignmentOperation):
+            self._apply_assignment(parent, key, edit)
+
+    def _apply_assignment(self, parent, key, operation):
+        def parse_as(rule):
+            return _parse(operation.source, rule)
+
+        step = operation.keypath[-1]
+        target = _edit_slot_value(parent, key)
+        if isinstance(parent, SxpbNest):
+            if isinstance(step, int):
+                parent[key] = parse_as("nest_item")
+            else:
+                parent[key][step] = parse_as("discriminated_nest")
+        elif isinstance(target, SxpbMesg):
+            parent[key] = parse_as("message_body")
+        elif isinstance(parent, SxpbList) or key == "":
+            parent[key] = _normalize_item(
+                parse_as("append_item"), _element_kind(target)
+            )
+        elif isinstance(target, SxpbDict):
+            parent[key] = parse_as("discriminated_dict")
+        elif isinstance(target, SxpbNest):
+            parent[key] = parse_as("discriminated_nest")
+        elif isinstance(target, (SxpbList, SxpbMany)):
+            initial, *edits = parse_as("list_payload")
+            result = _normalize_list(type(target)(), initial)
+            parent[key] = self._apply_list_edits(result, edits)
+        elif isinstance(target, SxpbLone):
+            raise SxpbParseError("Cannot assign a loneof directly.")
+        else:
+            parent[key] = parse_as("scalar_body")
 
     def _apply_append(self, target, payload):
         if isinstance(payload, FieldPayload):
             if not isinstance(target, payload.kind):
                 raise SxpbParseError("Field discriminator disagrees with target kind.")
             self._apply_message_fields(target, payload.fields)
-            return
+            return target
         if isinstance(payload, SxpbNest):
             if not isinstance(target, SxpbNest):
                 raise SxpbParseError("Expected a nest for a nest payload.")
-        else:
-            payload = _normalize_list(target, payload)
-        target.extend(payload)
+            return self._apply_nest_entries(target, payload)
+        initial, *edits = payload
+        target = _append_items(target, initial)
+        return self._apply_list_edits(target, edits)
+
+    def _apply_list_edits(self, target, edits):
+        for edit, items in zip(edits[::2], edits[1::2]):
+            self._apply_edit(target, edit)
+            if items:
+                target = _append_items(target, items)
+        return target
+
+    def _apply_nest_entries(self, target, entries):
+        for entry in entries:
+            if isinstance(entry, (str, SxpbLone)):
+                target.append(entry)
+            else:
+                self._apply_edit(target, entry)
+        return target
 
     def APPEND_ATOM(self, atom):
         spelling = atom.value
@@ -453,8 +495,14 @@ class SexpTransformer(Transformer):
             return FieldPayload(SxpbDict, items[1:])
         return FieldPayload(SxpbMesg, items)
 
+    def nest_payload(self, items):
+        return SxpbNest(items[1:])
+
     def list_payload(self, items):
         return items[1:]
+
+    def append_items(self, items):
+        return items
 
     def append_field(self, items):
         _, keypath, payload = items
@@ -484,7 +532,9 @@ class SexpTransformer(Transformer):
         return items
 
     def any_field(self, items):
-        key, value = items
+        key, value, *edits = items
+        if edits:
+            value = self._apply_list_edits(value, edits)
         return key, value
 
     def loneof_field(self, items):
@@ -496,8 +546,9 @@ class SexpTransformer(Transformer):
         return SxpbDict(items[1])
 
     def discriminated_manyof(self, items):
-        _, (name, value), body = items
-        return SxpbMany([SxpbLone({name: value}), *body])
+        _, (name, value), body, *edits = items
+        target = SxpbMany([SxpbLone({name: value}), *body])
+        return self._apply_list_edits(target, edits)
 
     def list_body(self, items):
         return _normalize_list(SxpbList(), items)
@@ -517,17 +568,18 @@ class SexpTransformer(Transformer):
         return self.string_body(items[1:])
 
     def discriminated_list(self, items):
-        return items[1]
+        _, target, *edits = items
+        return self._apply_list_edits(target, edits)
 
     def discriminated_nest(self, items):
         # items: [NEST_DISCRIM, nest_body]
         return items[-1]
 
     def nest_body(self, items):
-        return SxpbNest(items)
+        return self._apply_nest_entries(SxpbNest(), items)
 
-    def nonempty_nest_body(self, items):
-        return SxpbNest(items)
+    nonempty_nest_body = nest_body
+    implicit_subnest_body = nest_body
 
     @v_args(inline=True)
     def nest_leaf(self, leaf: str) -> str:
@@ -540,9 +592,6 @@ class SexpTransformer(Transformer):
         key = items[0]
         body = items[-1]
         return SxpbLone({key: body})
-
-    def implicit_subnest_body(self, items):
-        return SxpbNest(items)
 
     def anonymous_discriminated_nest(self, items):
         return SxpbLone({"": items[-1]})

@@ -394,20 +394,10 @@ class _ParserState:
 
 # ── toplevel dispatch ────────────────────────────────────────────────────────
 
-# start: message_body
-#       | discriminated_array
-#       | discriminated_dict
-#       | discriminated_manyof
-#       | discriminated_nest
-#
-# The parser detects which rule to use by looking at the first token.
-
 
 def _parse_start(st: _ParserState) -> Any:
     t = st.peek()
     if t.kind == LIST_DISCRIM:
-        # Could be discriminated_array or discriminated_manyof.
-        # We peek past LIST_DISCRIM to decide.
         return _parse_discriminated_list(st)
     elif t.kind == DICT_DISCRIM:
         return _parse_discriminated_dict(st)
@@ -417,12 +407,6 @@ def _parse_start(st: _ParserState) -> Any:
 
 
 # ── discriminators ───────────────────────────────────────────────────────────
-
-# discriminated_array: LIST_DISCRIM array_body
-# discriminated_manyof: LIST_DISCRIM any_field manyof_item*
-#
-# These share a LIST_DISCRIM prefix.  We merge them into one parse function
-# and disambiguate from the first element.
 
 
 def _starts_named_item(st: _ParserState) -> bool:
@@ -434,28 +418,43 @@ def _starts_named_item(st: _ParserState) -> bool:
 
 def _parse_discriminated_list(st: _ParserState) -> SxpbList | SxpbMany:
     st.expect(LIST_DISCRIM)
-    target = SxpbMany() if _starts_named_item(st) else SxpbList()
-    _parse_list_items(st, target)
-    return target
+    return _parse_list_items(st, SxpbList())
 
 
-def _parse_list_items(st: _ParserState, target: SxpbList | SxpbMany) -> None:
+def _parse_list_items(
+    st: _ParserState, target: SxpbList | SxpbMany, *, infer_kind: bool = True
+) -> SxpbList | SxpbMany:
     """Only anonymous items establish the element kind, including on append."""
-    manyof = isinstance(target, SxpbMany)
-    seed = None if manyof or not target else target[0]
+    seed = None
     while st.peek().kind not in (RPAREN, END):
-        if manyof and _starts_named_item(st):
+        if _try_parse_edit(st, target):
+            seed = None
+            infer_kind = True
+            continue
+        if _starts_named_item(st):
+            if not isinstance(target, SxpbMany):
+                if target or not infer_kind:
+                    raise _SxpbSyntaxError(
+                        "An array cannot hold named fields.", st.peek().line
+                    )
+                target = SxpbMany()
             st.next()
             name, value = _parse_any_field_content(st)
             st.expect(RPAREN)
             target.append(SxpbLone({name: value}))
         else:
-            if manyof and seed is None:
-                seed = next((item[""] for item in reversed(target) if "" in item), None)
+            manyof = isinstance(target, SxpbMany)
+            if seed is None and target:
+                seed = (
+                    next((item[""] for item in reversed(target) if "" in item), None)
+                    if manyof
+                    else target[0]
+                )
             item = _parse_anonymous_item(st, seed)
             if seed is None:
                 seed = item
             target.append(SxpbLone({"": item}) if manyof else item)
+    return target
 
 
 def _parse_anonymous_item(st: _ParserState, seed: Any) -> Any:
@@ -586,19 +585,28 @@ def _parse_message_fields(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
                 "Unexpected empty message '()' where a field was expected.",
                 st.peek().line,
             )
+        if _try_parse_edit(st, msg):
+            continue
         opening = st.expect(LPAREN)
-        if (
-            st.peek().kind == LPAREN
-            and st.peek_ahead().kind == PLAIN
-            and st.peek_ahead().value in ("+.", "-.", "+-")
-        ):
-            _parse_edit_field(st, msg)
-        else:
-            key, value = _parse_any_field_content(st)
-            if key in msg:
-                raise _SxpbSyntaxError(f"Duplicate field name {key!r}.", opening.line)
-            msg[key] = value
+        key, value = _parse_any_field_content(st)
+        if key in msg:
+            raise _SxpbSyntaxError(f"Duplicate field name {key!r}.", opening.line)
+        msg[key] = value
         st.expect(RPAREN)
+
+
+def _try_parse_edit(
+    st: _ParserState, root: SxpbDict | SxpbMesg | SxpbList | SxpbMany
+) -> bool:
+    if st.peek().kind != LPAREN or st.peek_ahead().kind != LPAREN:
+        return False
+    op = st.peek_ahead(2)
+    if op.kind != PLAIN or op.value not in ("+.", "-.", "+-"):
+        return False
+    st.next()
+    _parse_edit_field(st, root)
+    st.expect(RPAREN)
+    return True
 
 
 def _parse_keypath_step(st: _ParserState) -> str | int:
@@ -624,8 +632,10 @@ def _parse_keypath_step(st: _ParserState) -> str | int:
 
 def _resolve_edit_key(parent: Any, step: str | int, line: int) -> str | int:
     if isinstance(step, int):
-        if not isinstance(parent, SxpbList):
-            raise _SxpbSyntaxError("Expected an array or nest for an index.", line)
+        if not isinstance(parent, (SxpbList, SxpbMany)):
+            raise _SxpbSyntaxError(
+                "Expected an array, manyof, or nest for an index.", line
+            )
         if step >= len(parent):
             raise _SxpbSyntaxError(f"Index +{step} out of range.", line)
         return step
@@ -640,15 +650,14 @@ def _resolve_edit_key(parent: Any, step: str | int, line: int) -> str | int:
 
 def _edit_slot_value(parent: Any, key: str | int) -> Any:
     item = parent[key]
-    if isinstance(parent, SxpbNest) and isinstance(item, SxpbLone):
+    if isinstance(parent, (SxpbNest, SxpbMany)) and isinstance(item, SxpbLone):
         return next(iter(item.values()))
     return item
 
 
-def _parse_edit_field(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
+def _parse_edit_field(st: _ParserState, parent: Any) -> None:
     st.expect(LPAREN)
     operator = st.next()
-    parent: Any = msg
     while True:
         line = st.peek().line
         step = _parse_keypath_step(st)
@@ -661,6 +670,9 @@ def _parse_edit_field(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
     if operator.value == "-." and st.peek().kind == RPAREN:
         del parent[key]
         return
+    if isinstance(parent, SxpbMany):
+        parent = parent[key]
+        key = next(iter(parent))
     target = _edit_slot_value(parent, key)
     if operator.value == "+-":
         if isinstance(parent, SxpbNest):
@@ -668,21 +680,23 @@ def _parse_edit_field(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
                 parent[key] = _parse_nest_item(st)
             else:
                 parent[key][step] = _parse_discriminated_nest(st)
-        elif isinstance(parent, SxpbList) and not isinstance(target, SxpbMesg):
-            parent[key] = _parse_anonymous_item(st, parent[0])
+        elif (isinstance(parent, SxpbList) or key == "") and not isinstance(
+            target, SxpbMesg
+        ):
+            parent[key] = _parse_anonymous_item(st, target)
         else:
             parent[key] = _parse_replacement(st, target)
     elif operator.value == "+." and st.peek().kind != NUMBER:
-        _parse_append(st, target)
+        result = _parse_append(st, target)
+        if result is not target:
+            parent[key] = result
     else:
         parent[key] = _parse_numeric_edit(st, target, subtract=operator.value == "-.")
 
 
 def _parse_replacement(st: _ParserState, target: Any) -> Any:
     if isinstance(target, (SxpbMesg, SxpbDict, SxpbList, SxpbMany)):
-        result = type(target)()
-        _parse_append(st, result)
-        return result
+        return _parse_append(st, type(target)(), replacing=True)
     if isinstance(target, SxpbLone):
         raise _SxpbSyntaxError("Cannot assign a loneof directly.", st.peek().line)
     if st.peek().kind not in (
@@ -729,7 +743,7 @@ def _subnest_index(nest: SxpbNest, key: str, line: int) -> int:
     return found
 
 
-def _parse_append(st: _ParserState, target: Any) -> None:
+def _parse_append(st: _ParserState, target: Any, *, replacing: bool = False) -> Any:
     if isinstance(target, (SxpbMesg, SxpbDict)):
         if isinstance(target, SxpbDict):
             st.expect(DICT_DISCRIM)
@@ -740,15 +754,17 @@ def _parse_append(st: _ParserState, target: Any) -> None:
             )
         _parse_message_fields(st, target)
     elif isinstance(target, SxpbNest):
-        target.extend(_parse_discriminated_nest(st))
+        st.expect(NEST_DISCRIM)
+        _parse_nest_body(st, target)
     elif isinstance(target, (SxpbList, SxpbMany)):
         st.expect(LIST_DISCRIM)
-        _parse_list_items(st, target)
+        return _parse_list_items(st, target, infer_kind=not replacing)
     else:
         raise _SxpbSyntaxError(
             "Expected a message, dict, array, manyof, or nest for append.",
             st.peek().line,
         )
+    return target
 
 
 # ── any_field ────────────────────────────────────────────────────────────────
@@ -767,9 +783,7 @@ def _parse_any_field_content(st: _ParserState) -> tuple[str, Any]:
         if st.peek().kind == RPAREN:
             # manyof short form: ((key) item*)
             st.next()  # consume RPAREN closing (key)
-            manyof = SxpbMany()
-            _parse_list_items(st, manyof)
-            return key, manyof
+            return key, _parse_list_items(st, SxpbMany())
         else:
             # loneof: ((key subkey) value)
             subkey = _parse_field_name(st)
@@ -842,16 +856,13 @@ def _parse_field_value(st: _ParserState) -> Any:
 
 # ── nest ─────────────────────────────────────────────────────────────────────
 
-# nest_body: nest_item*
-# nest_item: nest_leaf | nest_subfield | discriminated_string_nest_subfield
-#            | anonymous_discriminated_string | anonymous_discriminated_nest
 
-
-def _parse_nest_body(st: _ParserState) -> SxpbNest:
-    """Parse a nest body (already inside a nest, discriminator consumed)."""
-    nest = SxpbNest()
+def _parse_nest_body(st: _ParserState, nest: SxpbNest | None = None) -> SxpbNest:
+    if nest is None:
+        nest = SxpbNest()
     while st.peek().kind not in (RPAREN, END):
-        nest.append(_parse_nest_item(st))
+        if not _try_parse_edit(st, nest):
+            nest.append(_parse_nest_item(st))
     return nest
 
 
@@ -910,13 +921,13 @@ def _parse_nest_item(st: _ParserState) -> str | SxpbLone:
         if inner.kind == NEST_DISCRIM:
             # anonymous_discriminated_nest: ( ("") nest_body )
             st.next()  # consume NEST_DISCRIM
-            body = _parse_nest_body(st)
-            st.expect(RPAREN)
-            if len(body) == 0:
+            if st.peek().kind == RPAREN:
                 raise _SxpbSyntaxError(
                     'Empty anonymous subnests must use the ("" ("") ...) form.',
                     t.line,
                 )
+            body = _parse_nest_body(st)
+            st.expect(RPAREN)
             return SxpbLone({"": body})
 
         # Regular nest_subfield: ( subnest_name nest_body )
