@@ -850,9 +850,18 @@ def _parse_nest_item(st: _ParserState) -> str | SxpbLone:
 # ── public API ───────────────────────────────────────────────────────────────
 
 
-def loads(text: str, precise: bool = False) -> Json:
-    """Parse one document."""
+def loads(text: str, precise: bool = False, *, max_depth: int | None = None) -> Json:
+    """Parse one document. max_depth bounds source nesting, excluding markers."""
     tokens = list(_tokenize(text))
+    if max_depth is not None:
+        depth = 0
+        for token in tokens:
+            if token.kind == LPAREN:
+                depth += 1
+                if depth > max_depth:
+                    raise _SxpbSyntaxError("SxPB is too deeply nested.", token.line)
+            elif token.kind == RPAREN:
+                depth -= 1
     st = _ParserState(tokens)
     data = _parse_start(st)
     if not st.at_end():
