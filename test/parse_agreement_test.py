@@ -58,6 +58,7 @@ VALID_SOURCES = [
 INVALID_SOURCES = [
     "(x (\u00a0()) 1)",
     '("\\\n" 1)',
+    '(n ("") ("" ("") hi))((-. n "\\\n"))',
     '(n ("") ("\r" hi))',
     r'(x "\ud800")',
     "(a (()))((+. a) (()) (();comment\n))",
@@ -477,6 +478,10 @@ def test_empty_string_item_boundaries(parse_module, source, expected):
             {"messages": [{"a": [1, 2]}]},
         ),
         (
+            "(a (()) 1)((-. a +0))((+. a) (()) blue)",
+            {"a": ["blue"]},
+        ),
+        (
             "(a (()))((+. a) (()) 1 2)((+. a) (()) 3)",
             {"a": [1, 2, 3]},
         ),
@@ -528,6 +533,93 @@ def test_explicit_append_operations(parse_module, source, expected):
 
 
 @pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_nest_append_uses_the_named_target_and_can_add_a_duplicate(parse_module):
+    source = """(goblin (posts ("") (guard "" east gate)))
+((+. goblin posts guard) ("") "bring a lantern")
+((+. goblin posts) ("") (guard "" north gate))"""
+    assert parse_module.loads(source, precise=True) == {
+        "goblin": {
+            "posts": [
+                {"guard": ["east gate", "bring a lantern"]},
+                {"guard": ["north gate"]},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_indexed_array_assignment_and_arithmetic_edit_the_same_slot(parse_module):
+    source = """(items (()) 10 20 60)
+((+- items +1) 40)
+((+. items +1) 10)
+((-. items +1) .5)"""
+    assert parse_module.loads(source, precise=True) == {"items": [10, 49.5, 60]}
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_indexed_array_assignment_uses_existing_array_kind(parse_module):
+    source = '(items (()) "blue key" trinket)((+- items +0) 02)((+. items) (()) 1e999)'
+    assert parse_module.loads(source, precise=True) == {
+        "items": ["02", "trinket", "1e999"]
+    }
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_indexed_nest_assignment_replaces_one_of_two_matching_entries(parse_module):
+    source = """(posts ("") (guard "" east gate) (guard "" west gate))
+((+- posts +0) (scout "" north gate))
+((+- posts guard +0) 007)"""
+    assert parse_module.loads(source, precise=True) == {
+        "posts": [{"scout": ["north gate"]}, {"guard": ["007"]}]
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '(posts ("") (guard east) (guard west))((+. posts guard) ("") late)',
+        '(items (()) 10)((+. items) ("") 20)',
+        '(posts ("") (guard east))((+. posts) (()) late)',
+        "(items (()) 10)((+. items +0 +#) (()) 20)",
+        '(posts ("") (guard east))((+. posts +0 +#) ("") (guard west))',
+        "(items (()) 10)((+. items +0) (()) 20)",
+        "(items (()) 10)((+- items +1) 20)",
+        '(items (()) 10)((+- items +0) "twenty")',
+        "(items (()) 10)((+- items +0) 20 30)",
+        "(items (()) 1 2)((+- items +0) 1e999)",
+        '(posts ("") 10)((+. posts +0) 20)',
+    ],
+    ids=[
+        "ambiguous-nest",
+        "nest-marker-for-array",
+        "list-marker-for-nest",
+        "array-insertion-unsupported",
+        "nest-insertion-unsupported",
+        "cannot-append-to-number",
+        "index-out-of-range",
+        "assignment-wrong-array-kind",
+        "assignment-more-than-one-item",
+        "assignment-overflow",
+        "nest-arithmetic-unsupported",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_invalid_collection_edits_fail_parse(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
     "source",
     [
         "(a (()) 1)(a (()) 2)",
@@ -559,6 +651,321 @@ def test_explicit_append_operations(parse_module, source, expected):
     "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
 )
 def test_append_and_duplicate_field_failures(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_delete_nested_dict_field(parse_module):
+    source = "(goblin (stats () (health 70) (mana 10)))\n((-. goblin stats mana))"
+    result = parse_module.loads(source, precise=True)
+    assert result == {"goblin": {"stats": {"health": 70}}}
+    assert type(result["goblin"]["stats"]) is type(
+        parse_module.loads("()", precise=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_delete_frees_name_for_later_declaration(parse_module):
+    source = '(stats () ("42" 10) ((-. "42")) ("42" 20))'
+    assert parse_module.loads(source, precise=True) == {"stats": {"42": 20}}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(stats (mana 10))((-. stats mana))((-. stats mana))",
+        "(stats (mana 10))((-. stats mana field))",
+        "(stats (mana 10))((-. stats mana) 5 6)",
+        "(mana 10)((-.mana))",
+        "((-.))",
+    ],
+    ids=["double-delete", "scalar-parent", "payload", "unseparated", "no-keypath"],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_invalid_delete_fails_parse(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_index_deletion_uses_current_zero_based_positions(parse_module):
+    source = """(goblin (items (()) "blue key" trinket "blue key" torch))
+((-. goblin items +0))
+((-. goblin items +1))"""
+    assert parse_module.loads(source, precise=True) == {
+        "goblin": {"items": ["trinket", "torch"]}
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(items (()) trinket)((-. items +0))((-. items +0))",
+        "(items (()) trinket)((-. items +0.0))",
+        "(items (key trinket))((-. items +0))",
+    ],
+    ids=["out-of-range", "not-an-index", "not-an-array-or-nest"],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_invalid_indexed_delete_fails_parse(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_indexed_nest_delete_selects_one_of_two_same_named_entries(parse_module):
+    source = (
+        '(posts ("") (guard "" east gate) (guard "" west gate) bell)((-. posts +1))'
+    )
+    assert parse_module.loads(source, precise=True) == {
+        "posts": [{"guard": ["east gate"]}, "bell"]
+    }
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_edits_descend_into_array_messages(parse_module):
+    source = """(party (())
+ (() (stats () (mana 10)) (pack (()) rope) (badge tin))
+ (() (stats () (mana 7)) ("+0" 2)))
+((+. party +0 stats mana) 5)
+((+. party +0 pack) (()) torch)
+((-. party +0 badge))
+((+- party +1 stats) () (mana 20))
+((+. party +1 "+0") 1)"""
+    assert parse_module.loads(source, precise=True) == {
+        "party": [
+            {"stats": {"mana": 15}, "pack": ["rope", "torch"]},
+            {"stats": {"mana": 20}, "+0": 3},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_edits_descend_into_nest_bodies_by_index(parse_module):
+    source = """(posts ("") (guard (password east)) (guard (password west)))
+((-. posts +0 password))
+((+. posts +0) ("") bell)
+((+- posts +1 +0) (signal "" ring twice))"""
+    assert parse_module.loads(source, precise=True) == {
+        "posts": [{"guard": ["bell"]}, {"guard": [{"signal": ["ring twice"]}]}]
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(party (()) (() (mana 10)))((+. party +1 mana) 5)",
+        '(party () ("+0" (mana 10)))((+. party +0 mana) 5)',
+        "((choice branch) (mana 10))((+. choice branch mana) 5)",
+    ],
+    ids=["intermediate-out-of-range", "index-is-not-a-key", "loneof-is-not-a-nest"],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_invalid_intermediate_edit_steps_fail_parse(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_delete_named_subnests_preserves_order_and_anonymous_strings(parse_module):
+    source = """(goblin (hideout ("")
+ (entrance "" behind the bakery)
+ password
+ (password "" the rats are on strike)
+ (door (password "" open sesame) (color blue))))
+((-. goblin hideout password))
+((-. goblin hideout door password))"""
+    assert parse_module.loads(source, precise=True) == {
+        "goblin": {
+            "hideout": [
+                {"entrance": ["behind the bakery"]},
+                "password",
+                {"door": [{"color": ["blue"]}]},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '(posts ("") guard)((-. posts guard))',
+        '(posts ("") (guard east) (guard east))((-. posts guard))',
+        '(hideout ("") (door (password first)) (door (color blue)))((-. hideout door password))',
+    ],
+    ids=[
+        "anonymous-string-only",
+        "ambiguous-final-name",
+        "ambiguous-intermediate-name",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_delete_requires_one_match_at_each_subnest_step(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_append_groups_relative_edits_but_assignment_replaces(parse_module):
+    source = """(party (())
+ (() (health 70) (mana 10))
+ (() (health 80) (mana 5))
+)
+((+. party +0)
+ (armor 3)
+ ((+- mana) 20)
+ ((-. health) 5)
+)
+((+- party +1) (mana 4))
+((+- party +1 mana) 7)"""
+    assert parse_module.loads(source, precise=True) == {
+        "party": [{"health": 65, "mana": 20, "armor": 3}, {"mana": 7}]
+    }
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_discriminated_append_and_replacement(parse_module):
+    source = """(stats () (mana 2))
+((+. stats) () (armor 1) ((+. mana) 4))
+(pack (()) 1 2)
+((+- pack) (()) rope key)
+(posts ("") (guard west))
+((+- posts guard) ("") 007 bell)
+((history) (event a))
+((+- history) (()) (event b))"""
+    expected = """(stats () (mana 6) (armor 1))
+(pack (()) rope key)
+(posts ("") (guard 007 bell))
+((history) (event b))"""
+    assert _type_snapshot(parse_module.loads(source, precise=True)) == _type_snapshot(
+        parse_module.loads(expected, precise=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_empty_assignment_clears_while_empty_append_preserves(parse_module):
+    source = """(m (x 1))(d () (x 2))(a (()) (() (x 3)) (() (x 4)))
+((+. m))
+((+- d) ())
+((+- a +0))
+((+. a +1))"""
+    expected = "(m (x 1))(d ())(a (()) () (() (x 4)))"
+    assert _type_snapshot(parse_module.loads(source, precise=True)) == _type_snapshot(
+        parse_module.loads(expected, precise=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_assignment_replaces_subtree_before_next_edit(parse_module):
+    source = "(stats (gear (weight 5)))\n((+- stats) (gear (slots 4) (size small)) ((-. gear slots)))"
+    assert parse_module.loads(source, precise=True) == {
+        "stats": {"gear": {"size": "small"}}
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "((+- stats) (mana 20))",
+        "(stats 10)((+- stats) (mana 20))",
+        "(stats () (health 70))((+- stats) (mana 20))",
+        "(stats (health 70))((+- stats) () (mana 20))",
+        "(stats (mana 1))((+. stats) (mana 2))",
+        "(stats (mana 1))((+- stats) ((+. mana) 1))",
+        "(stats () (mana 1))((+. stats) (x 2))",
+        "(stats (mana 1))((+. stats) () (x 2))",
+        "(a (()) ())((+- a +0) (() (x 2)))",
+        "(a (()) ())((+- a +0) ())",
+    ],
+    ids=[
+        "missing",
+        "scalar",
+        "dict-without-marker",
+        "message-with-dict-marker",
+        "duplicate-append",
+        "replacement-does-not-inherit",
+        "dict-append-without-marker",
+        "message-append-with-marker",
+        "wrapped-message",
+        "indexed-message-with-dict-marker",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_assignment_requires_matching_container(parse_module, source):
+    with pytest.raises(SxpbParseError):
+        parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_arithmetic_applies_in_order_and_preserves_integer_results(parse_module):
+    source = """(goblin (stats () (health 70) (mana 20)))
+((+. goblin stats mana) 5)
+((-. goblin stats mana) 2)
+((-. goblin stats health) .5)"""
+    result = parse_module.loads(source, precise=True)
+    stats = result["goblin"]["stats"]
+    assert stats == {"health": 69.5, "mana": 23}
+    assert type(stats["mana"]) is int
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(mana +true)((+. mana) 5)",
+        '(mana "20")((-. mana) 2)',
+        '(mana 20)((-. mana) "2")',
+        "(mana 20)((+. mana) +true)",
+        "(mana 20)((+. mana) ١)",
+        "(mana 1e308)((+. mana) 1e308)",
+    ],
+    ids=[
+        "bool-target",
+        "string-target",
+        "string-operand",
+        "bool-operand",
+        "non-ascii-digit",
+        "infinite-result",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_invalid_arithmetic_fails_parse(parse_module, source):
     with pytest.raises(SxpbParseError):
         parse_module.loads(source, precise=True)
 

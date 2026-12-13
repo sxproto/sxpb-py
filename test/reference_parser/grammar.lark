@@ -2,7 +2,7 @@
       | discriminated_manyof | discriminated_nest
 
 message_body: message_item*
-?message_item: any_field | append_field
+?message_item: any_field | arithmetic_field | append_field | delete_field | assign_field
 
 any_field: "(" field_name field_body ")"
          | "(" "(" field_name ")" manyof_body ")"
@@ -48,10 +48,17 @@ discriminated_string_nest_subfield: "(" subnest_name discriminated_string ")"
 anonymous_discriminated_nest: "(" STRING_DISCRIM NEST_DISCRIM nest_body ")"
                             | "(" NEST_DISCRIM nonempty_nest_body ")"
 
-append_field: "(" "(" "+." edit_path ")" list_payload ")"
-edit_path: field_name+
+# Editing: +., -., +-
+arithmetic_field: "(" "(" (ADD_OP | SUB_OP) keypath ")" SIGNED_NUMBER ")"
+append_field: "(" "(" ADD_OP keypath ")" (field_payload | list_payload | discriminated_nest) ")"
+delete_field: "(" "(" SUB_OP keypath ")" ")"
+assign_field: "(" "(" ASSIGN_OP keypath ")" assign_payload ")"
+keypath: (field_name | EDIT_INDEX)+
+
+field_payload: DICT_DISCRIM? message_item*
 list_payload: LIST_DISCRIM append_item*
 ?append_item: any_field | anonymous_message | quoted_item | APPEND_ATOM
+assign_payload: (PLAIN | MULTILINE_STRING | ESCAPED_STRING | "(" assign_payload ")")*
 
 # Type discriminators: (), (()), (""), ""
 # We tolerate unconventional blank space but not comments.
@@ -66,6 +73,10 @@ ATOM_END: /(?=[ \t\n\v\f\r;"()]|$)/
 
 BOOLEAN: ("+true" | "+false") ATOM_END
 SIGNED_NUMBER: /[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?/ ATOM_END
+EDIT_INDEX: "+" /[0-9]+/ ATOM_END
+ADD_OP: "+." ATOM_END
+SUB_OP: "-." ATOM_END
+ASSIGN_OP: "+-" ATOM_END
 
 # Keep this prefix logic in parity with Fildesh's has_sxpb_bare_prefix().
 BARE: ("--" | "..") PLAIN?

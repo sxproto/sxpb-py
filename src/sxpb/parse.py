@@ -590,9 +590,9 @@ def _parse_message_fields(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
         if (
             st.peek().kind == LPAREN
             and st.peek_ahead().kind == PLAIN
-            and st.peek_ahead().value == "+."
+            and st.peek_ahead().value in ("+.", "-.", "+-")
         ):
-            _parse_append_field(st, msg)
+            _parse_edit_field(st, msg)
         else:
             key, value = _parse_any_field_content(st)
             if key in msg:
@@ -601,59 +601,154 @@ def _parse_message_fields(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
         st.expect(RPAREN)
 
 
-def _resolve_append_target(
-    msg: SxpbDict | SxpbMesg,
-    path: list[str],
-    token: _Token,
-) -> SxpbList | SxpbMany:
-    current: Any = msg
-    for key in path:
-        if not isinstance(current, (SxpbMesg, SxpbDict)):
-            raise _SxpbSyntaxError(
-                "Expected message or dict in append operation keypath.",
-                token.line,
-            )
-        if key not in current:
-            raise _SxpbSyntaxError("Unknown append target.", token.line)
-        current = current[key]
-
-    if isinstance(current, SxpbMany):
-        return current
-    if type(current) is SxpbList:
-        return current
-    raise _SxpbSyntaxError(
-        "Expected append target to be an array or manyof.", token.line
-    )
+def _parse_keypath_step(st: _ParserState) -> str | int:
+    token = st.peek()
+    if token.kind == NUMBER and re.fullmatch(r"\+[0-9]+", token.value):
+        st.next()
+        try:
+            return int(token.value)
+        except ValueError:
+            raise _SxpbSyntaxError("Index out of range.", token.line) from None
+    if token.kind == RPAREN:
+        raise _SxpbSyntaxError(
+            "An edit needs a keypath. Declare new fields directly in the current body.",
+            token.line,
+        )
+    if token.kind in (DICT_DISCRIM, LIST_DISCRIM, NEST_DISCRIM):
+        raise _SxpbSyntaxError(
+            "Use only names and +N indices in a keypath. Put the marker after it.",
+            token.line,
+        )
+    return _parse_field_name(st)
 
 
-def _parse_append_field(
-    st: _ParserState,
-    msg: SxpbDict | SxpbMesg,
-) -> None:
-    """Parse ``((+. path...) (()) elements...)`` relative to ``msg``."""
+def _resolve_edit_key(parent: Any, step: str | int, line: int) -> str | int:
+    if isinstance(step, int):
+        if not isinstance(parent, SxpbList):
+            raise _SxpbSyntaxError("Expected an array or nest for an index.", line)
+        if step >= len(parent):
+            raise _SxpbSyntaxError(f"Index +{step} out of range.", line)
+        return step
+    if isinstance(parent, SxpbNest):
+        return _subnest_index(parent, step, line)
+    if not isinstance(parent, (SxpbMesg, SxpbDict)):
+        raise _SxpbSyntaxError("Expected a message, dict, or nest for a name.", line)
+    if step not in parent:
+        raise _SxpbSyntaxError(f"Unknown field {step!r} in keypath.", line)
+    return step
+
+
+def _edit_slot_value(parent: Any, key: str | int) -> Any:
+    item = parent[key]
+    if isinstance(parent, SxpbNest) and isinstance(item, SxpbLone):
+        return next(iter(item.values()))
+    return item
+
+
+def _parse_edit_field(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
     st.expect(LPAREN)
     operator = st.next()
-    if operator.kind != PLAIN or operator.value != "+.":
-        raise _SxpbSyntaxError("Expected append operator '+.'.", operator.line)
+    parent: Any = msg
+    while True:
+        line = st.peek().line
+        step = _parse_keypath_step(st)
+        key = _resolve_edit_key(parent, step, line)
+        if st.peek().kind == RPAREN:
+            st.next()
+            break
+        parent = _edit_slot_value(parent, key)
 
-    path: list[str] = []
-    while st.peek().kind not in (RPAREN, END):
-        path.append(_parse_field_name(st))
-    if not path:
-        raise _SxpbSyntaxError(
-            "Expected a field name in the append keypath.", operator.line
-        )
-    st.expect(RPAREN)
+    if operator.value == "-." and st.peek().kind == RPAREN:
+        del parent[key]
+        return
+    target = _edit_slot_value(parent, key)
+    if operator.value == "+-":
+        if isinstance(parent, SxpbNest):
+            if isinstance(step, int):
+                parent[key] = _parse_nest_item(st)
+            else:
+                parent[key][step] = _parse_discriminated_nest(st)
+        elif isinstance(parent, SxpbList) and not isinstance(target, SxpbMesg):
+            parent[key] = _parse_anonymous_item(st, parent[0])
+        else:
+            parent[key] = _parse_replacement(st, target)
+    elif operator.value == "+." and st.peek().kind != NUMBER:
+        _parse_append(st, target)
+    else:
+        parent[key] = _parse_numeric_edit(st, target, subtract=operator.value == "-.")
 
-    target = _resolve_append_target(msg, path, operator)
-    if st.peek().kind != LIST_DISCRIM:
+
+def _parse_replacement(st: _ParserState, target: Any) -> Any:
+    if isinstance(target, (SxpbMesg, SxpbDict, SxpbList, SxpbMany)):
+        result = type(target)()
+        _parse_append(st, result)
+        return result
+    if isinstance(target, SxpbLone):
+        raise _SxpbSyntaxError("Cannot assign a loneof directly.", st.peek().line)
+    if st.peek().kind not in (
+        NUMBER,
+        BOOLEAN,
+        BARE,
+        QUOTED_STRING,
+        MULTILINE_STRING,
+        STRING_DISCRIM,
+    ):
+        raise _SxpbSyntaxError("Expected a scalar replacement.", st.peek().line)
+    return _parse_field_value(st)
+
+
+def _parse_numeric_edit(
+    st: _ParserState, target: Any, *, subtract: bool
+) -> int | float:
+    operand = st.expect(NUMBER)
+    if type(target) not in (int, float):
+        raise _SxpbSyntaxError("Expected a number for arithmetic.", operand.line)
+    amount = _number(operand)
+    try:
+        result = target - amount if subtract else target + amount
+        if type(result) is int:
+            str(result)  # Respect the interpreter's decimal conversion limit.
+    except (OverflowError, ValueError):
         raise _SxpbSyntaxError(
-            "Expected (()) discriminator before append elements.",
+            "Number out of range in arithmetic.", operand.line
+        ) from None
+    if isinstance(result, float) and not math.isfinite(result):
+        raise _SxpbSyntaxError("Arithmetic result must be finite.", operand.line)
+    return result
+
+
+def _subnest_index(nest: SxpbNest, key: str, line: int) -> int:
+    found = None
+    for i, item in enumerate(nest):
+        if isinstance(item, SxpbLone) and key in item:
+            if found is not None:
+                raise _SxpbSyntaxError(f"Ambiguous subnest name {key!r}.", line)
+            found = i
+    if found is None:
+        raise _SxpbSyntaxError(f"Unknown subnest name {key!r}.", line)
+    return found
+
+
+def _parse_append(st: _ParserState, target: Any) -> None:
+    if isinstance(target, (SxpbMesg, SxpbDict)):
+        if isinstance(target, SxpbDict):
+            st.expect(DICT_DISCRIM)
+        elif st.peek().kind == LPAREN and st.peek_ahead().kind == DICT_DISCRIM:
+            raise _SxpbSyntaxError(
+                "Supply message fields directly, without an anonymous array-item wrapper.",
+                st.peek().line,
+            )
+        _parse_message_fields(st, target)
+    elif isinstance(target, SxpbNest):
+        target.extend(_parse_discriminated_nest(st))
+    elif isinstance(target, (SxpbList, SxpbMany)):
+        st.expect(LIST_DISCRIM)
+        _parse_list_items(st, target)
+    else:
+        raise _SxpbSyntaxError(
+            "Expected a message, dict, array, manyof, or nest for append.",
             st.peek().line,
         )
-    st.next()
-
-    _parse_list_items(st, target)
 
 
 # ── any_field ────────────────────────────────────────────────────────────────

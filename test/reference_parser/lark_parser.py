@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import math
 import re
@@ -6,7 +8,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Union
 
-from lark import Lark, Transformer, v_args
+from lark import Lark, Token, Transformer, v_args
 from lark.exceptions import LarkError, VisitError
 
 from sxpb.exceptions import SxpbParseError
@@ -135,10 +137,37 @@ class PlainString(UnquotedString):
     """A reserved-prefix atom accepted only after string context exists."""
 
 
+Keypath = list[Union[str, int]]
+
+
+@dataclass
+class FieldPayload:
+    kind: type[SxpbMesg | SxpbDict]
+    fields: list[Any]
+
+
 @dataclass
 class AppendOperation:
-    path: list[str]
-    items: list[Any]
+    keypath: Keypath
+    payload: FieldPayload | list[Any] | SxpbNest
+
+
+@dataclass
+class DeleteOperation:
+    keypath: Keypath
+
+
+@dataclass
+class AssignmentOperation:
+    keypath: Keypath
+    source: str
+
+
+@dataclass
+class ArithmeticOperation:
+    keypath: Keypath
+    amount: int | float
+    subtract: bool
 
 
 @dataclass
@@ -211,19 +240,87 @@ def _element_kind(item):
     raise SxpbParseError("Unsupported list item.")
 
 
-def _apply_append(message, operation):
-    target = message
-    for key in operation.path:
-        if not isinstance(target, (SxpbMesg, SxpbDict)):
-            raise SxpbParseError(
-                "Expected message or dict in append operation keypath."
-            )
-        if key not in target:
-            raise SxpbParseError("Unknown append target.")
-        target = target[key]
+def _resolve_edit_key(parent, step):
+    if isinstance(step, int):
+        if not isinstance(parent, SxpbList):
+            raise SxpbParseError("Expected an array or nest for an index.")
+        if step >= len(parent):
+            raise SxpbParseError("Index out of range.")
+        return step
+    if isinstance(parent, SxpbNest):
+        return _subnest_index(parent, step)
+    if not isinstance(parent, (SxpbMesg, SxpbDict)):
+        raise SxpbParseError("Expected a message, dict, or nest for a name.")
+    if step not in parent:
+        raise SxpbParseError("Unknown edit target.")
+    return step
 
-    appended = _normalize_list(target, operation.items)
-    target.extend(appended)
+
+def _edit_slot_value(parent, key):
+    item = parent[key]
+    if isinstance(parent, SxpbNest) and isinstance(item, SxpbLone):
+        return next(iter(item.values()))
+    return item
+
+
+def _resolve_edit_slot(parent, keypath):
+    for step in keypath[:-1]:
+        parent = _edit_slot_value(parent, _resolve_edit_key(parent, step))
+    return parent, _resolve_edit_key(parent, keypath[-1])
+
+
+def _subnest_index(nest, key):
+    matches = [
+        i for i, item in enumerate(nest) if isinstance(item, SxpbLone) and key in item
+    ]
+    if len(matches) != 1:
+        raise SxpbParseError("Expected exactly one matching subnest.")
+    return matches[0]
+
+
+def _apply_assignment(parent, key, operation):
+    def parse_as(rule):
+        return _parse(operation.source, rule)
+
+    step = operation.keypath[-1]
+    target = _edit_slot_value(parent, key)
+    if isinstance(parent, SxpbNest):
+        if isinstance(step, int):
+            parent[key] = parse_as("nest_item")
+        else:
+            parent[key][step] = parse_as("discriminated_nest")
+    elif isinstance(target, SxpbMesg):
+        parent[key] = parse_as("message_body")
+    elif isinstance(parent, SxpbList):
+        parent[key] = _normalize_item(parse_as("append_item"), _element_kind(target))
+    elif isinstance(target, SxpbDict):
+        parent[key] = parse_as("discriminated_dict")
+    elif isinstance(target, SxpbNest):
+        parent[key] = parse_as("discriminated_nest")
+    elif isinstance(target, (SxpbList, SxpbMany)):
+        parent[key] = _normalize_list(type(target)(), parse_as("list_payload"))
+    elif isinstance(target, SxpbLone):
+        raise SxpbParseError("Cannot assign a loneof directly.")
+    else:
+        parent[key] = parse_as("scalar_body")
+
+
+def _apply_arithmetic(parent, key, operation):
+    target = _edit_slot_value(parent, key)
+    if type(target) not in (int, float):
+        raise SxpbParseError("Expected a number for arithmetic.")
+    try:
+        if operation.subtract:
+            result = target - operation.amount
+        else:
+            result = target + operation.amount
+        if type(result) is int:
+            str(result)
+    except (OverflowError, ValueError) as exc:
+        raise SxpbParseError("Number out of range in arithmetic.") from exc
+    if isinstance(result, float) and not math.isfinite(result):
+        raise SxpbParseError("Arithmetic result must be finite.")
+    parent[key] = result
 
 
 def _normalize_list(target, items):
@@ -246,6 +343,10 @@ def _normalize_list(target, items):
 
 
 class SexpTransformer(Transformer):
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+
     def BARE(self, s):
         return UnquotedString(s.value)
 
@@ -302,17 +403,42 @@ class SexpTransformer(Transformer):
 
     def message_body(self, fields):
         message = SxpbMesg()
-        for field in fields:
-            if isinstance(field, AppendOperation):
-                _apply_append(message, field)
-                continue
-            key, val = field
-            if key in message:
-                raise SxpbParseError(
-                    "Duplicate field name. Use explicit append syntax for list fields."
-                )
-            message[key] = val
+        self._apply_message_fields(message, fields)
         return message
+
+    def _apply_message_fields(self, message, fields):
+        for field in fields:
+            if isinstance(field, tuple):
+                key, val = field
+                if key in message:
+                    raise SxpbParseError(
+                        "Duplicate field name. Use explicit append syntax for list fields."
+                    )
+                message[key] = val
+                continue
+
+            parent, key = _resolve_edit_slot(message, field.keypath)
+            if isinstance(field, AppendOperation):
+                self._apply_append(_edit_slot_value(parent, key), field.payload)
+            elif isinstance(field, DeleteOperation):
+                del parent[key]
+            elif isinstance(field, ArithmeticOperation):
+                _apply_arithmetic(parent, key, field)
+            elif isinstance(field, AssignmentOperation):
+                _apply_assignment(parent, key, field)
+
+    def _apply_append(self, target, payload):
+        if isinstance(payload, FieldPayload):
+            if not isinstance(target, payload.kind):
+                raise SxpbParseError("Field discriminator disagrees with target kind.")
+            self._apply_message_fields(target, payload.fields)
+            return
+        if isinstance(payload, SxpbNest):
+            if not isinstance(target, SxpbNest):
+                raise SxpbParseError("Expected a nest for a nest payload.")
+        else:
+            payload = _normalize_list(target, payload)
+        target.extend(payload)
 
     def APPEND_ATOM(self, atom):
         spelling = atom.value
@@ -322,14 +448,39 @@ class SexpTransformer(Transformer):
             return UnquotedString(spelling)
         return PlainString(spelling)
 
+    def field_payload(self, items):
+        if items and isinstance(items[0], Token) and items[0].type == "DICT_DISCRIM":
+            return FieldPayload(SxpbDict, items[1:])
+        return FieldPayload(SxpbMesg, items)
+
     def list_payload(self, items):
         return items[1:]
 
     def append_field(self, items):
-        path, payload = items
-        return AppendOperation(path, payload)
+        _, keypath, payload = items
+        return AppendOperation(keypath, payload)
 
-    def edit_path(self, items):
+    def delete_field(self, items):
+        _, keypath = items
+        return DeleteOperation(keypath)
+
+    def assign_field(self, items):
+        _, keypath, payload = items
+        meta = payload.meta
+        source = "" if meta.empty else self.source[meta.start_pos : meta.end_pos]
+        return AssignmentOperation(keypath, source)
+
+    def arithmetic_field(self, items):
+        operator, keypath, operand = items
+        return ArithmeticOperation(keypath, operand.value, subtract=operator == "-.")
+
+    def EDIT_INDEX(self, token):
+        try:
+            return int(token)
+        except ValueError as exc:
+            raise SxpbParseError("Index out of range.") from exc
+
+    def keypath(self, items):
         return items
 
     def any_field(self, items):
@@ -404,15 +555,33 @@ class SexpTransformer(Transformer):
         return SxpbLone({key: SxpbNest([content])})
 
 
-sxpb_parser = Lark(GRAMMAR, start="start")
+sxpb_parser = Lark(
+    GRAMMAR,
+    start=[
+        "start",
+        "message_body",
+        "scalar_body",
+        "nest_item",
+        "append_item",
+        "discriminated_dict",
+        "discriminated_nest",
+        "list_payload",
+    ],
+    propagate_positions=True,
+)
+
+
+def _parse(text, rule):
+    tree = sxpb_parser.parse(text, start=rule)
+    try:
+        return SexpTransformer(text).transform(tree)
+    except VisitError as error:
+        raise error.orig_exc from error
 
 
 def loads(text: str, precise: bool = False) -> Json:
     try:
-        tree = sxpb_parser.parse(text)
-        data = SexpTransformer().transform(tree)
-    except VisitError as error:
-        raise error.orig_exc from error
+        data = _parse(text, "start")
     except LarkError as e:
         raise SxpbParseError(_format_lark_error(e, text)) from e
     if not precise:
