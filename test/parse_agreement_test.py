@@ -75,6 +75,7 @@ INVALID_SOURCES = [
     r'(value "unknown \q escape")',
     "(value +trueish)",
     "(value +almost)",
+    "(value 1e999)",
     "((kind) 1 two +false)",
     # Non-bare special prefixes and numeric-looking field names.
     "(value +)",
@@ -458,8 +459,8 @@ def test_empty_string_item_boundaries(parse_module, source, expected):
             {"outer": {"d": {"entry": {"a": [1, 2]}}}},
         ),
         (
-            "(a (()) one)((+. a) (()) 02 +true)",
-            {"a": ["one", "02", "+true"]},
+            "(a (()) one)((+. a) (()) 02 +true 1e999)",
+            {"a": ["one", "02", "+true", "1e999"]},
         ),
         (
             "(a (()) +true)((+. a) (()) 00 +01 +false)",

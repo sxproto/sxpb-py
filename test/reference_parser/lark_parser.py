@@ -1,6 +1,8 @@
 import json
+import math
 import re
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Union
 
@@ -12,8 +14,8 @@ from sxpb.jsonutil import to_plain_types
 from sxpb.types import SxpbDict, SxpbList, SxpbLone, SxpbMany, SxpbMesg, SxpbNest
 
 GRAMMAR = (Path(__file__).parent / "grammar.lark").read_text()
-NUM_INT = re.compile(r"^[+-]?\d+$")
-NUM_FLOAT = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
+NUM_INT = re.compile(r"^[+-]?\d+$", re.ASCII)
+NUMBER = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$", re.ASCII)
 BARE_ATOM = re.compile(
     r"^(?:--[^ \t\n\v\f\r;\"()]*|\.\.[^ \t\n\v\f\r;\"()]*|-|\.|"
     r"[-.]?[^-+.0123456789 \t\n\v\f\r;\"()][^ \t\n\v\f\r;\"()]*)$"
@@ -130,13 +132,26 @@ class AppendOperation:
     items: list[Any]
 
 
+@dataclass
 class ScalarAtom:
-    """Parsed scalar value with source spelling retained for list reconciliation."""
+    """Defer conversion until the list kind is known."""
 
-    def __init__(self, value: int | float | bool, spelling: str, line: int) -> None:
-        self.value = value
-        self.spelling = spelling
-        self.line = line
+    spelling: str
+    line: int
+
+    @cached_property
+    def value(self):
+        if self.spelling in ("+true", "+false"):
+            return self.spelling == "+true"
+        if NUM_INT.match(self.spelling):
+            try:
+                return int(self.spelling)
+            except ValueError as exc:
+                raise SxpbParseError("Number out of range.") from exc
+        value = float(self.spelling)
+        if not math.isfinite(value):
+            raise SxpbParseError(f"Line {self.line}: Number must be finite.")
+        return value
 
 
 def _normalize_scalar_list(items, *, kind):
@@ -210,7 +225,7 @@ class _AppendElementNormalizer:
         if isinstance(value, (int, float)):
             return "scalar", "number"
         if isinstance(value, ScalarAtom):
-            scalar_kind = "bool" if isinstance(value.value, bool) else "number"
+            scalar_kind = "bool" if value.spelling in ("+true", "+false") else "number"
             return "scalar", scalar_kind
         raise SxpbParseError("Unsupported append element.")
 
@@ -315,12 +330,8 @@ class SexpTransformer(Transformer):
 
     def APPEND_ATOM(self, atom):
         spelling = atom.value
-        if spelling in ("+true", "+false"):
-            return ScalarAtom(spelling == "+true", spelling, atom.line)
-        if NUM_INT.match(spelling):
-            return ScalarAtom(int(spelling), spelling, atom.line)
-        if NUM_FLOAT.match(spelling):
-            return ScalarAtom(float(spelling), spelling, atom.line)
+        if spelling in ("+true", "+false") or NUMBER.match(spelling):
+            return ScalarAtom(spelling, atom.line)
         if BARE_ATOM.match(spelling):
             return UnquotedString(spelling)
         return PlainString(spelling)
@@ -328,17 +339,11 @@ class SexpTransformer(Transformer):
     def SUBNEST_PLAIN_NAME(self, s):
         return str(s)
 
-    @v_args(inline=True)
-    def BOOLEAN(self, b):
-        return ScalarAtom(b.value == "+true", b.value, b.line)
+    def BOOLEAN(self, token):
+        return ScalarAtom(token.value, token.line)
 
-    @v_args(inline=True)
-    def SIGNED_NUMBER(self, n):
-        if NUM_INT.match(n.value):
-            return ScalarAtom(int(n.value), n.value, n.line)
-        if NUM_FLOAT.match(n.value):
-            return ScalarAtom(float(n.value), n.value, n.line)
-        return n.value
+    def SIGNED_NUMBER(self, token):
+        return ScalarAtom(token.value, token.line)
 
     def NONEMPTY_ESCAPED_STRING(self, s):
         return _decode_quoted_content(s.value[1:-1])

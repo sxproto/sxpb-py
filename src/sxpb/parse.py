@@ -10,6 +10,7 @@ without an intermediate parse tree or transformer.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Union, cast
 
@@ -57,7 +58,7 @@ END = "END"  # end of input
 
 
 # Pre-compiled patterns for the tokenizer
-_RE_NUMBER = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_RE_NUMBER = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$", re.ASCII)
 _RE_LIST_DISCRIM = re.compile(r"\(\s*\(\s*\)\s*\)", re.ASCII)
 _RE_NEST_DISCRIM = re.compile(r'\(\s*""\s*\)', re.ASCII)
 _RE_DICT_DISCRIM = re.compile(r"\(\s*\)", re.ASCII)
@@ -82,10 +83,16 @@ def _has_sxpb_special_prefix(s: str) -> bool:
     return False
 
 
-def _number_from_spelling(spelling: str) -> int | float:
-    if re.fullmatch(r"[+-]?\d+", spelling):
-        return int(spelling)
-    return float(spelling)
+def _number(token: _Token) -> int | float:
+    try:
+        if re.fullmatch(r"[+-]?[0-9]+", token.value):
+            return int(token.value)
+        value = float(token.value)
+    except ValueError:
+        raise _SxpbSyntaxError("Number out of range.", token.line) from None
+    if not math.isfinite(value):
+        raise _SxpbSyntaxError("Number must be finite.", token.line)
+    return value
 
 
 def _boolean_from_spelling(spelling: str) -> bool:
@@ -641,7 +648,7 @@ def _parse_array_body(
             accept_scalar(t)
         elif t.kind == NUMBER:
             spelling = t.value
-            result.append(_number_from_spelling(spelling))
+            result.append(spelling if scalar_normalizer.string_first else _number(t))
             accept_scalar(t, spelling=spelling)
             st.next()
         elif t.kind == BOOLEAN:
@@ -792,7 +799,7 @@ def _parse_list_item(
     t = st.peek()
     if t.kind == NUMBER:
         st.next()
-        return _number_from_spelling(t.value)
+        return t.value if allow_plain else _number(t)
     if t.kind == BOOLEAN:
         st.next()
         return _boolean_from_spelling(t.value)
@@ -1156,7 +1163,7 @@ def _parse_field_value(st: _ParserState) -> Any:
 
     if t.kind == NUMBER:
         st.next()
-        return _number_from_spelling(t.value)
+        return _number(t)
 
     if t.kind == BOOLEAN:
         st.next()

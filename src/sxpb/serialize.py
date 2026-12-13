@@ -1,3 +1,4 @@
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -151,6 +152,8 @@ def _format_atom(
 ):
     if isinstance(v, bool):
         return "+true" if v else "+false"
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError("SxPB numbers must be finite.")
     if isinstance(v, (int, float)):
         return str(v)
     s = str(v)

@@ -24,6 +24,11 @@ def test_condensed_serialization():
     assert sxpb.dumps(data, indent=-1) == expected_output
 
 
+def test_nonfinite_number_cannot_turn_an_array_into_strings():
+    with pytest.raises(ValueError):
+        sxpb.dumps({"a": [float("inf"), 2]})
+
+
 def test_array_serialization_with_indents():
     """Tests array serialization with different indents."""
     data = {"a": [1, 2, 3]}
