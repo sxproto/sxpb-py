@@ -469,10 +469,6 @@ def test_empty_string_item_boundaries(parse_module, source, expected):
             {"a": ["one", "02", "+true", "1e999"]},
         ),
         (
-            "(a (()) +true)((+. a) (()) 00 +01 +false)",
-            {"a": [True, False, True, False]},
-        ),
-        (
             "(a (()) (() (x 1)))((+. a) (()) () (() (x 2)))",
             {"a": [{"x": 1}, {}, {"x": 2}]},
         ),
@@ -565,6 +561,14 @@ def test_explicit_append_operations(parse_module, source, expected):
 def test_append_and_duplicate_field_failures(parse_module, source):
     with pytest.raises(SxpbParseError):
         parse_module.loads(source, precise=True)
+
+
+@pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_boolean_append_coerces_numbers(parse_module):
+    result = parse_module.loads("(a (()) +true)((+. a) (()) 00 +01 +false)")
+    assert _type_snapshot(result) == _type_snapshot({"a": [True, False, True, False]})
 
 
 @pytest.mark.parametrize(

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, Union, cast
+from typing import Any, Union
 
 from .exceptions import SxpbParseError
 from .jsonutil import to_plain_types
@@ -57,6 +57,21 @@ BOOLEAN = "BOOLEAN"  # Raw +true or +false spelling; converted only as a scalar.
 END = "END"  # end of input
 
 
+_TOKEN_NAMES = {
+    LPAREN: "'('",
+    RPAREN: "')'",
+    LIST_DISCRIM: "array or manyof marker (())",
+    NEST_DISCRIM: 'nest marker ("")',
+    DICT_DISCRIM: "dict marker ()",
+    NUMBER: "number",
+    END: "end of input",
+}
+
+
+def _describe(token: _Token) -> str:
+    return _TOKEN_NAMES.get(token.kind, repr(token.value))
+
+
 # Pre-compiled patterns for the tokenizer
 _RE_NUMBER = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$", re.ASCII)
 _RE_LIST_DISCRIM = re.compile(r"\(\s*\(\s*\)\s*\)", re.ASCII)
@@ -67,7 +82,6 @@ _RE_BARE = re.compile(
     r"^(--[^ \t\n\v\f\r;\"()]*|\.\.[^ \t\n\v\f\r;\"()]*|-|\.|"
     r"[-.]?[^-+.0123456789 \t\n\v\f\r;\"()][^ \t\n\v\f\r;\"()]*)$"
 )
-_RE_PLAIN = re.compile(r"^[^\t\n\v\f\r;\"()]+$")
 
 
 def _has_sxpb_special_prefix(s: str) -> bool:
@@ -339,12 +353,11 @@ def _tokenize(text: str):
 class _ParserState:
     """Mutable parse state: token stream + position."""
 
-    __slots__ = ("tokens", "pos", "_saved")
+    __slots__ = ("tokens", "pos")
 
     def __init__(self, tokens: list[_Token]) -> None:
         self.tokens = tokens
         self.pos = 0
-        self._saved: int = 0
 
     def peek(self) -> _Token:
         return self.tokens[self.pos]
@@ -370,27 +383,13 @@ class _ParserState:
                     "Expected one of the following:\n"
                     "  - a closing parenthesis `)`\n"
                 )
-            elif t.kind == END:
-                msg = f"Unexpected end of input (expected {kind})"
             else:
-                msg = f"Expected {kind}, found {t.kind} ({t.value!r})"
+                msg = f"Expected {_TOKEN_NAMES.get(kind, kind)}, found {_describe(t)}."
             raise _SxpbSyntaxError(msg, t.line)
         return t
 
     def at_end(self) -> bool:
         return self.peek().kind == END
-
-    def save(self) -> None:
-        self._saved = self.pos
-
-    def restore(self) -> None:
-        self.pos = self._saved
-
-    def skip_newlines(self) -> None:
-        """Skip blank lines between toplevel expressions."""
-        while self.peek().kind == END:
-            return  # actual end
-        # END is the real sentinel; blank lines are just whitespace (already skipped)
 
 
 # ── toplevel dispatch ────────────────────────────────────────────────────────
@@ -414,19 +413,7 @@ def _parse_start(st: _ParserState) -> Any:
         return _parse_discriminated_dict(st)
     elif t.kind == NEST_DISCRIM:
         return _parse_discriminated_nest(st)
-    elif t.kind == END:
-        raise _SxpbSyntaxError("Unexpected end of input", 0)
-    elif t.kind == RPAREN:
-        t = st.next()
-        raise _SxpbSyntaxError(
-            "Found an unexpected character ')'.\n\n"
-            "Expected one of the following:\n"
-            "  - an opening parenthesis `(`\n",
-            t.line,
-        )
-    else:
-        # Must be message_body — return as toplevel Mesg
-        return SxpbMesg(_parse_message_body(st, allow_empty=True))
+    return _parse_message_body(st)
 
 
 # ── discriminators ───────────────────────────────────────────────────────────
@@ -438,418 +425,80 @@ def _parse_start(st: _ParserState) -> Any:
 # and disambiguate from the first element.
 
 
-def _parse_discriminated_list(st: _ParserState, stop_kind: str = END) -> Any:
-    """Parse LIST_DISCRIM ... as either discriminated_array or discriminated_manyof.
-
-    stop_kind indicates which token stops the list:
-    - END for toplevel (no closing paren)
-    - RPAREN when the list is a field value
-    """
-    st.expect(LIST_DISCRIM)
-    if st.peek().kind == END or st.peek().kind == RPAREN:
-        return SxpbList()
-
-    t = st.peek()
-    if t.kind == DICT_DISCRIM:
-        return _parse_array_body(st)
-    elif t.kind in (NUMBER, BOOLEAN, QUOTED_STRING, MULTILINE_STRING):
-        # Scalar array (numbers, booleans, or strings)
-        return _parse_array_body(st)
-    elif t.kind == STRING_DISCRIM:
-        # discriminated string → string array
-        return _parse_array_body(st)
-    elif t.kind in (BARE, PLAIN):
-        return _parse_array_body(st)
-    elif t.kind == LPAREN:
-        # Ambiguous: could be an array of messages or a manyof.
-        # Parse with list-item disambiguation.
-        return _parse_discriminated_list_content(st, stop_kind)
-    else:
-        raise _SxpbSyntaxError("Unexpected list element.", t.line)
-
-
-class _ScalarListNormalizer:
-    """Reconcile scalar elements using the first element's literal kind."""
-
-    def __init__(self) -> None:
-        self._kind: str | None = None
-
-    @property
-    def string_first(self) -> bool:
-        return self._kind == "string"
-
-    def seed(self, value: Any, token: _Token) -> None:
-        """Reconstruct the scalar kind from an existing collection element."""
-        if isinstance(value, str):
-            incoming_kind = "string"
-        elif isinstance(value, bool):
-            incoming_kind = "bool"
-        elif isinstance(value, (int, float)):
-            incoming_kind = "number"
-        else:
-            raise _SxpbSyntaxError(
-                "Inconsistent existing append target element types.", token.line
-            )
-        if self._kind is None:
-            self._kind = incoming_kind
-        elif self._kind != incoming_kind:
-            raise _SxpbSyntaxError(
-                "Inconsistent existing append target element types.", token.line
-            )
-
-    def normalize(
-        self,
-        value: Any,
-        token: _Token,
-        *,
-        spelling: str | None = None,
-    ) -> Any:
-        if self._kind is None:
-            if isinstance(value, str):
-                self._kind = "string"
-            elif isinstance(value, bool):
-                self._kind = "bool"
-            else:
-                self._kind = "number"
-
-        if self._kind == "string":
-            return spelling if spelling is not None else value
-
-        if self._kind == "number":
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return value
-            raise _SxpbSyntaxError("Unexpected literal type.", token.line)
-
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, int):
-            if (
-                spelling is not None
-                and not spelling.startswith("-")
-                and value in (0, 1)
-            ):
-                return bool(value)
-            raise _SxpbSyntaxError("Expected a bool, not an int.", token.line)
-        raise _SxpbSyntaxError("Unexpected literal type.", token.line)
-
-
-class _AnonymousListNormalizer:
-    """Apply array element-kind constraints to anonymous list elements."""
-
-    def __init__(self, *, container: str) -> None:
-        self._container = container
-        self._kind: str | None = None
-        self._scalar = _ScalarListNormalizer()
-
-    @property
-    def string_first(self) -> bool:
-        return self._kind == "scalar" and self._scalar.string_first
-
-    def seed(self, value: Any, token: _Token) -> None:
-        """Reconstruct the anonymous kind from an existing collection element."""
-        is_message = isinstance(value, (SxpbMesg, SxpbDict))
-        incoming_kind = "message" if is_message else "scalar"
-        if self._kind is None:
-            self._kind = incoming_kind
-        elif self._kind != incoming_kind:
-            raise _SxpbSyntaxError(
-                "Inconsistent existing append target element types.", token.line
-            )
-        if not is_message:
-            self._scalar.seed(value, token)
-
-    def normalize(
-        self,
-        value: Any,
-        token: _Token,
-        *,
-        spelling: str | None = None,
-    ) -> Any:
-        is_message = isinstance(value, (SxpbMesg, SxpbDict))
-        incoming_kind = "message" if is_message else "scalar"
-        if self._kind is None:
-            self._kind = incoming_kind
-        elif self._kind != incoming_kind:
-            if incoming_kind == "message":
-                raise _SxpbSyntaxError(
-                    f"Unexpected message {self._container} element.", token.line
-                )
-            raise _SxpbSyntaxError("Unexpected literal type.", token.line)
-
-        if is_message:
-            return value
-        return self._scalar.normalize(value, token, spelling=spelling)
-
-
-def _reject_reserved_array_string_starter(token: _Token) -> None:
-    """Reject a PLAIN atom until a first string establishes string context."""
-    raise _SxpbSyntaxError(
-        f"A bare word cannot begin with a reserved prefix (got {token.value!r}).",
-        token.line,
+def _starts_named_item(st: _ParserState) -> bool:
+    return st.peek().kind == LPAREN and st.peek_ahead().kind not in (
+        DICT_DISCRIM,
+        STRING_DISCRIM,
     )
 
 
-def _parse_array_body(
-    st: _ParserState,
-    already_have_discriminators: bool = False,
-    seed_value: Any = None,
-) -> SxpbList:
-    """Parse array elements, optionally seeded by one existing element."""
-    result = SxpbList()
-    scalar_normalizer = _ScalarListNormalizer()
-    array_kind: str | None = None
+def _parse_discriminated_list(st: _ParserState) -> SxpbList | SxpbMany:
+    st.expect(LIST_DISCRIM)
+    target = SxpbMany() if _starts_named_item(st) else SxpbList()
+    _parse_list_items(st, target)
+    return target
 
-    def accept_message(token: _Token) -> None:
-        nonlocal array_kind
-        if array_kind == "scalar":
-            raise _SxpbSyntaxError("Unexpected message array element.", token.line)
-        array_kind = "message"
 
-    def accept_scalar(token: _Token, *, spelling: str | None = None) -> None:
-        nonlocal array_kind
-        if array_kind == "message":
-            raise _SxpbSyntaxError("Unexpected literal type.", token.line)
-        array_kind = "scalar"
-        result[-1] = scalar_normalizer.normalize(result[-1], token, spelling=spelling)
-
-    if seed_value is not None:
-        seed_token = st.peek()
-        if isinstance(seed_value, (SxpbMesg, SxpbDict)):
-            accept_message(seed_token)
+def _parse_list_items(st: _ParserState, target: SxpbList | SxpbMany) -> None:
+    """Only anonymous items establish the element kind, including on append."""
+    manyof = isinstance(target, SxpbMany)
+    seed = None if manyof or not target else target[0]
+    while st.peek().kind not in (RPAREN, END):
+        if manyof and _starts_named_item(st):
+            st.next()
+            name, value = _parse_any_field_content(st)
+            st.expect(RPAREN)
+            target.append(SxpbLone({name: value}))
         else:
-            array_kind = "scalar"
-            scalar_normalizer.seed(seed_value, seed_token)
-
-    while not st.at_end():
-        t = st.peek()
-        if t.kind == RPAREN:
-            break
-        if t.kind == END:
-            break
-
-        if t.kind == DICT_DISCRIM:
-            accept_message(t)
-            _parse_message_array_item(st, result)
-        elif t.kind == LPAREN:
-            # anonymous_discriminated_message or anonymous_discriminated_string
-            _parse_message_array_item(st, result)
-            if isinstance(result[-1], str):
-                accept_scalar(t)
-            else:
-                accept_message(t)
-        elif t.kind == STRING_DISCRIM:
-            # Inside an array, bare ``""`` is one empty string element.
-            # Parenthesized ``("" words...)`` remains discriminated and greedy.
-            st.next()
-            result.append("")
-            accept_scalar(t)
-        elif t.kind in (QUOTED_STRING, MULTILINE_STRING, BARE):
-            _parse_string_array_item(st, result)
-            accept_scalar(t)
-        elif t.kind == PLAIN:
-            if not scalar_normalizer.string_first:
-                _reject_reserved_array_string_starter(t)
-            _parse_string_array_item(st, result)
-            accept_scalar(t)
-        elif t.kind == NUMBER:
-            spelling = t.value
-            result.append(spelling if scalar_normalizer.string_first else _number(t))
-            accept_scalar(t, spelling=spelling)
-            st.next()
-        elif t.kind == BOOLEAN:
-            spelling = t.value
-            result.append(_boolean_from_spelling(spelling))
-            accept_scalar(t, spelling=spelling)
-            st.next()
-        else:
-            raise _SxpbSyntaxError("Unexpected list element.", t.line)
-
-    return result
+            if manyof and seed is None:
+                seed = next((item[""] for item in reversed(target) if "" in item), None)
+            item = _parse_anonymous_item(st, seed)
+            if seed is None:
+                seed = item
+            target.append(SxpbLone({"": item}) if manyof else item)
 
 
-def _parse_message_array_item(st: _ParserState, result: SxpbList) -> None:
-    """empty_message | anonymous_discriminated_message."""
-    t = st.peek()
+def _parse_anonymous_item(st: _ParserState, seed: Any) -> Any:
+    """Parse one array item using the existing element kind, if any."""
+    t = st.next()
     if t.kind == DICT_DISCRIM:
-        st.next()
-        # empty_message: just a ()
-        result.append(SxpbMesg())
+        item = SxpbMesg()
     elif t.kind == LPAREN:
-        st.next()
-        t2 = st.peek()
         if st.peek_ahead().kind == RPAREN:
             raise _SxpbSyntaxError("Expected an anonymous item body.", t.line)
-        if t2.kind == DICT_DISCRIM:
-            # anonymous_discriminated_message: ( () message_body )
-            st.next()  # consume DICT_DISCRIM
-            body = _parse_message_body(st, allow_empty=True)
-            st.expect(RPAREN)
-            result.append(body)
-        elif t2.kind == STRING_DISCRIM:
-            # anonymous_discriminated_string: ( "" ... )
-            val = _parse_discriminated_string(st)
-            st.expect(RPAREN)
-            result.append(val)
+        if st.peek().kind == STRING_DISCRIM:
+            item = _parse_discriminated_string(st)
         else:
-            raise _SxpbSyntaxError(
-                f'Expected () or ("") in array body, got {t2.kind}',
-                t2.line,
-            )
-
-
-def _parse_string_array_item(st: _ParserState, result: SxpbList) -> None:
-    """Parse one item of string_array_body."""
-    t = st.peek()
-    if t.kind == STRING_DISCRIM:
-        st.next()
-        val = _parse_string_body(st, discriminated=True)
-        result.append(val)
-    elif t.kind == LPAREN:
-        # anonymous_discriminated_string: ( "" ... )
-        st.next()
-        st.expect(STRING_DISCRIM)
-        val = _parse_string_body(st, discriminated=True)
+            st.expect(DICT_DISCRIM)
+            item = _parse_message_body(st)
         st.expect(RPAREN)
-        result.append(val)
-    elif t.kind in (QUOTED_STRING, MULTILINE_STRING):
-        result.append(t.value)
-        st.next()
-    elif t.kind in (BARE, PLAIN):
-        result.append(t.value)
-        st.next()
-    elif t.kind in (NUMBER, BOOLEAN):
-        result.append(t.value)
-        st.next()
-
-
-def _parse_discriminated_list_content(st: _ParserState, stop_kind: str = END) -> Any:
-    """Disambiguate discriminated_array vs discriminated_manyof by content.
-
-    A named first element selects manyof; later anonymous elements do not
-    change that choice.  stop_kind is END at top level and RPAREN in a field.
-    """
-    items: list[Any] = []
-    scalar_normalizer = _ScalarListNormalizer()
-    manyof_normalizer = _AnonymousListNormalizer(container="manyof")
-    is_manyof = False
-    array_kind: str | None = None
-
-    while not st.at_end():
-        t = st.peek()
-        if t.kind == END:
-            break
-        if t.kind == RPAREN and stop_kind == RPAREN:
-            break
-        allow_plain = (
-            manyof_normalizer.string_first
-            if is_manyof
-            else array_kind == "scalar" and scalar_normalizer.string_first
+    elif t.kind == STRING_DISCRIM:
+        item = ""
+    elif t.kind in (QUOTED_STRING, MULTILINE_STRING, BARE):
+        item = t.value
+    elif isinstance(seed, str) and t.kind in (PLAIN, NUMBER, BOOLEAN):
+        return t.value
+    elif t.kind == NUMBER:
+        item = _number(t)
+    elif t.kind == BOOLEAN:
+        item = _boolean_from_spelling(t.value)
+    elif t.kind == PLAIN:
+        raise _SxpbSyntaxError(
+            f"A bare word cannot begin with a reserved prefix (got {t.value!r}).",
+            t.line,
         )
-        if t.kind == PLAIN and not allow_plain:
-            _reject_reserved_array_string_starter(t)
+    else:
+        raise _SxpbSyntaxError("Expected a list element.", t.line)
 
-        item = _parse_list_item(
-            st,
-            allow_plain=allow_plain,
-            empty_string_item=bool(items),
-        )
-        if item is None:
-            raise _SxpbSyntaxError("Unexpected list element.", t.line)
-
-        is_named = isinstance(item, (tuple, SxpbLone, SxpbMany))
-        is_anon_message = isinstance(item, (SxpbMesg, SxpbDict))
-        if not items:
-            is_manyof = is_named
-        if is_manyof:
-            if not is_named:
-                spelling = t.value if t.kind in (NUMBER, BOOLEAN) else None
-                item = manyof_normalizer.normalize(item, t, spelling=spelling)
-            items.append(item)
-            continue
-        if is_named:
-            raise _SxpbSyntaxError("Array cannot hold fields.", t.line)
-        if is_anon_message:
-            if array_kind == "scalar":
-                raise _SxpbSyntaxError("Unexpected message array element.", t.line)
-            array_kind = "message"
-        else:
-            if array_kind == "message":
-                raise _SxpbSyntaxError("Unexpected literal type.", t.line)
-            array_kind = "scalar"
-            spelling = t.value if t.kind in (NUMBER, BOOLEAN) else None
-            item = scalar_normalizer.normalize(item, t, spelling=spelling)
-        items.append(item)
-
-    if not items:
-        return SxpbList()
-    if not is_manyof:
-        return SxpbList(items)
-
-    return SxpbMany([_as_manyof_element(item) for item in items])
-
-
-def _as_manyof_element(item: Any) -> Any:
-    if isinstance(item, tuple):
-        return SxpbLone({item[0]: item[1]})
-    if isinstance(item, (SxpbLone, SxpbMany)):
+    if seed is None or type(item) is type(seed):
         return item
-    return SxpbLone({"": item})
-
-
-def _parse_list_item(
-    st: _ParserState,
-    *,
-    allow_plain: bool = False,
-    empty_string_item: bool = False,
-) -> Any:
-    """Parse one list/manyof item with caller-selected string boundaries."""
-    t = st.peek()
-    if t.kind == NUMBER:
-        st.next()
-        return t.value if allow_plain else _number(t)
-    if t.kind == BOOLEAN:
-        st.next()
-        return _boolean_from_spelling(t.value)
-    if t.kind in (QUOTED_STRING, MULTILINE_STRING, BARE):
-        st.next()
-        return t.value
-    if t.kind == PLAIN and allow_plain:
-        st.next()
-        return t.value
-    if t.kind == STRING_DISCRIM:
-        if empty_string_item:
-            st.next()
-            return ""
-        # Outside an established array, this begins a discriminated string.
-        return _parse_discriminated_string(st)
-    if t.kind == LPAREN:
-        st.next()
-        inner = st.peek()
-        if (
-            inner.kind in (DICT_DISCRIM, STRING_DISCRIM)
-            and st.peek_ahead().kind == RPAREN
-        ):
-            raise _SxpbSyntaxError("Expected an anonymous item body.", t.line)
-        if inner.kind == DICT_DISCRIM:
-            # anonymous_discriminated_message: ( () message_body )
-            st.next()
-            body = _parse_message_body(st, allow_empty=True)
-            st.expect(RPAREN)
-            return body
-        if inner.kind == STRING_DISCRIM:
-            # anonymous_discriminated_string: ( "" ... )
-            val = _parse_discriminated_string(st)
-            st.expect(RPAREN)
-            return val
-        # any_field — _parse_any_field_content leaves pos at RPAREN.
-        # We must consume it (unlike _parse_any_field which does).
-        result = _parse_any_field_content(st)
-        st.expect(RPAREN)
-        return result
-    if t.kind == DICT_DISCRIM:
-        st.next()
-        return SxpbMesg()
-    return None
+    if type(seed) in (int, float) and type(item) in (int, float):
+        return item
+    if isinstance(seed, bool) and type(item) is int:
+        if not t.value.startswith("-") and item in (0, 1):
+            return bool(item)
+        raise _SxpbSyntaxError("Expected a bool, not an int.", t.line)
+    raise _SxpbSyntaxError("Incompatible list element.", t.line)
 
 
 # ── discriminated_dict ───────────────────────────────────────────────────────
@@ -859,7 +508,7 @@ def _parse_list_item(
 
 def _parse_discriminated_dict(st: _ParserState) -> SxpbDict:
     st.expect(DICT_DISCRIM)
-    return SxpbDict(_parse_message_body(st, allow_empty=True))
+    return SxpbDict(_parse_message_body(st))
 
 
 # ── discriminated_nest ───────────────────────────────────────────────────────
@@ -923,59 +572,33 @@ def _parse_string_body(st: _ParserState, discriminated: bool = False) -> str:
 
 # ── message_body ─────────────────────────────────────────────────────────────
 
-# message_body: any_field*
 
-
-def _parse_message_body(st: _ParserState, allow_empty: bool = False) -> SxpbMesg:
-    """Parse any_field* and combine into a SxpbMesg."""
+def _parse_message_body(st: _ParserState) -> SxpbMesg:
     msg = SxpbMesg()
-    while not st.at_end():
-        t = st.peek()
-        if t.kind == RPAREN:
-            break
-        if t.kind == END:
-            break
-        if t.kind == LPAREN:
-            field = _parse_any_field(st, msg)
-            if field is not None:
-                key, value = field
-                _merge_field_into_message(msg, key, value, line=t.line)
-        elif t.kind == DICT_DISCRIM:
-            raise _SxpbSyntaxError(
-                "Unexpected empty message '()' where a field was expected.",
-                t.line,
-            )
-        else:
-            raise _SxpbSyntaxError(
-                f"Unexpected token outside field: {t.kind} ({t.value!r})",
-                t.line,
-            )
-
+    _parse_message_fields(st, msg)
     return msg
 
 
-def _merge_field_into_message(
-    msg: SxpbDict | SxpbMesg,
-    key: str,
-    value: Any,
-    *,
-    line: int,
-) -> None:
-    """Add one uniquely named field to a message or dict."""
-    if key in msg:
-        raise _SxpbSyntaxError(
-            "Duplicate field name. Use explicit append syntax for list fields.",
-            line,
-        )
-    msg[key] = value
-
-
-def _is_append_operator(st: _ParserState) -> bool:
-    return (
-        st.peek().kind == LPAREN
-        and st.peek_ahead().kind == PLAIN
-        and st.peek_ahead().value == "+."
-    )
+def _parse_message_fields(st: _ParserState, msg: SxpbDict | SxpbMesg) -> None:
+    while st.peek().kind not in (RPAREN, END):
+        if st.peek().kind == DICT_DISCRIM:
+            raise _SxpbSyntaxError(
+                "Unexpected empty message '()' where a field was expected.",
+                st.peek().line,
+            )
+        opening = st.expect(LPAREN)
+        if (
+            st.peek().kind == LPAREN
+            and st.peek_ahead().kind == PLAIN
+            and st.peek_ahead().value == "+."
+        ):
+            _parse_append_field(st, msg)
+        else:
+            key, value = _parse_any_field_content(st)
+            if key in msg:
+                raise _SxpbSyntaxError(f"Duplicate field name {key!r}.", opening.line)
+            msg[key] = value
+        st.expect(RPAREN)
 
 
 def _resolve_append_target(
@@ -1030,52 +653,14 @@ def _parse_append_field(
         )
     st.next()
 
-    if isinstance(target, SxpbMany):
-        normalizer = _AnonymousListNormalizer(container="manyof")
-        for element in reversed(target):
-            if not isinstance(element, SxpbLone) or len(element) != 1:
-                continue
-            key, value = next(iter(element.items()))
-            if key == "":
-                normalizer.seed(value, operator)
-                break
-        items = _parse_manyof_items(st, normalizer)
-        appended = [_as_manyof_element(item) for item in items]
-    else:
-        seed_value = target[0] if target else None
-        appended = _parse_array_body(st, seed_value=seed_value)
-
-    target.extend(appended)
+    _parse_list_items(st, target)
 
 
 # ── any_field ────────────────────────────────────────────────────────────────
 
 
-# any_field: regular_field | loneof_field | manyof_field
-#
-# All start with LPAREN, but we disambiguate after consuming the first field_name.
-
-
-def _parse_any_field(
-    st: _ParserState,
-    msg: SxpbDict | SxpbMesg,
-) -> tuple[str, Any] | None:
-    """Parse a field or apply an append operation in the current message."""
-    st.expect(LPAREN)
-    if _is_append_operator(st):
-        _parse_append_field(st, msg)
-        st.expect(RPAREN)
-        return None
-    result = _parse_any_field_content(st)
-    st.expect(RPAREN)
-    return result
-
-
-def _parse_any_field_content(st: _ParserState) -> tuple[str, Any] | None:
-    """Parse field content after LPAREN consumed; leaves position at RPAREN.
-
-    IMPORTANT: does NOT consume the outer RPAREN.  Callers must do that.
-    """
+def _parse_any_field_content(st: _ParserState) -> tuple[str, Any]:
+    """Parse a field between its outer parentheses."""
     t = st.peek()
 
     # After outer LPAREN, seeing LPAREN again means:
@@ -1087,33 +672,19 @@ def _parse_any_field_content(st: _ParserState) -> tuple[str, Any] | None:
         if st.peek().kind == RPAREN:
             # manyof short form: ((key) item*)
             st.next()  # consume RPAREN closing (key)
-            items = _parse_manyof_items(st)
-            # _parse_manyof_items stops at the field's closing RPAREN (unconsumed).
-            if not items:
-                return key, SxpbMany()
-            return key, SxpbMany([_as_manyof_element(item) for item in items])
+            manyof = SxpbMany()
+            _parse_list_items(st, manyof)
+            return key, manyof
         else:
             # loneof: ((key subkey) value)
             subkey = _parse_field_name(st)
             st.expect(RPAREN)  # close (key subkey)
-            value = _parse_field_value(st)
-            return key, SxpbLone({subkey: value})
+            return key, SxpbLone({subkey: _parse_field_value(st)})
 
     # regular_field or manyof_field option 1: (field_name ...)
     key = _parse_field_name(st)
 
-    if st.peek().kind == RPAREN:
-        # (field_name) — empty value
-        return key, SxpbMesg()
-
-    if st.peek().kind == LIST_DISCRIM:
-        # manyof_field option 1: (field_name LIST_DISCRIM any_field*)
-        value = _parse_discriminated_list(st, stop_kind=RPAREN)
-        return key, value
-
-    # regular_field value
-    value = _parse_field_value(st)
-    return key, value
+    return key, _parse_field_value(st)
 
 
 # ── field parsing helpers ────────────────────────────────────────────────────
@@ -1127,18 +698,13 @@ def _parse_field_name(st: _ParserState) -> str:
     if t.kind == STRING_DISCRIM:
         raise _SxpbSyntaxError("Found an unexpected character '\"'.", t.line)
     raise _SxpbSyntaxError(
-        f"Expected field name, found {t.kind} ({t.value!r})",
+        f"Expected field name, found {_describe(t)}.",
         t.line,
     )
 
 
 def _parse_field_value(st: _ParserState) -> Any:
-    """Parse the value part of a field: scalar_body | message_body | discriminated_*.
-
-    IMPORTANT: This function NEVER consumes the outer RPAREN of the enclosing
-    field.  The caller (_parse_any_field_content) always does st.expect(RPAREN)
-    after this returns.
-    """
+    """Parse the value, leaving the field's closing parenthesis unconsumed."""
     t = st.peek()
 
     if t.kind == RPAREN:
@@ -1146,11 +712,10 @@ def _parse_field_value(st: _ParserState) -> Any:
         return SxpbMesg()
 
     if t.kind == LPAREN:
-        return _parse_message_body(st, allow_empty=True)
+        return _parse_message_body(st)
 
     if t.kind == NUMBER:
-        st.next()
-        return _number(t)
+        return _number(st.next())
 
     if t.kind == BOOLEAN:
         st.next()
@@ -1166,7 +731,7 @@ def _parse_field_value(st: _ParserState) -> Any:
         return _parse_discriminated_string(st)
 
     if t.kind == LIST_DISCRIM:
-        return _parse_discriminated_list(st, stop_kind=RPAREN)
+        return _parse_discriminated_list(st)
 
     if t.kind == DICT_DISCRIM:
         return _parse_discriminated_dict(st)
@@ -1180,35 +745,6 @@ def _parse_field_value(st: _ParserState) -> Any:
     )
 
 
-def _parse_manyof_items(
-    st: _ParserState,
-    normalizer: _AnonymousListNormalizer | None = None,
-) -> list[Any]:
-    """Parse a manyof body, ignoring named items during kind reconciliation."""
-    items: list[Any] = []
-    if normalizer is None:
-        normalizer = _AnonymousListNormalizer(container="manyof")
-    while not st.at_end():
-        t = st.peek()
-        if t.kind in (RPAREN, END):
-            break
-        if t.kind == PLAIN and not normalizer.string_first:
-            _reject_reserved_array_string_starter(t)
-
-        item = _parse_list_item(
-            st,
-            allow_plain=normalizer.string_first,
-            empty_string_item=True,
-        )
-        if item is None:
-            raise _SxpbSyntaxError("Unexpected manyof element.", t.line)
-        if not isinstance(item, (tuple, SxpbLone, SxpbMany)):
-            spelling = t.value if t.kind in (NUMBER, BOOLEAN) else None
-            item = normalizer.normalize(item, t, spelling=spelling)
-        items.append(item)
-    return items
-
-
 # ── nest ─────────────────────────────────────────────────────────────────────
 
 # nest_body: nest_item*
@@ -1219,19 +755,8 @@ def _parse_manyof_items(
 def _parse_nest_body(st: _ParserState) -> SxpbNest:
     """Parse a nest body (already inside a nest, discriminator consumed)."""
     nest = SxpbNest()
-    while not st.at_end():
-        t = st.peek()
-        if t.kind == RPAREN:
-            break
-        if t.kind == END:
-            break
-        item = _parse_nest_item(st)
-        if item is None:
-            raise _SxpbSyntaxError(
-                "Nest can only hold nests and strings.",
-                t.line,
-            )
-        nest.append(item)
+    while st.peek().kind not in (RPAREN, END):
+        nest.append(_parse_nest_item(st))
     return nest
 
 
@@ -1252,7 +777,7 @@ def _parse_subnest_name(st: _ParserState) -> str:
     return t.value
 
 
-def _parse_nest_item(st: _ParserState) -> Any:
+def _parse_nest_item(st: _ParserState) -> str | SxpbLone:
     """Parse a single nest item."""
     t = st.peek()
 
@@ -1276,28 +801,16 @@ def _parse_nest_item(st: _ParserState) -> Any:
             raise _SxpbSyntaxError("Unexpected empty parens in nest", inner.line)
 
         if inner.kind == STRING_DISCRIM:
-            # Could be:
-            #   - discriminated_string_nest_subfield: (subnest_name "")
-            #   - anonymous_discriminated_string: ("" ...)
-            #   - anonymous_discriminated_nest: ("" ("") ...)
-            #   - nest_subfield with STRING_DISCRIM before nest body
-            st.next()  # consume STRING_DISCRIM
-
-            # What follows STRING_DISCRIM?
-            after = st.peek()
-            if after.kind == NEST_DISCRIM:
-                # ("" ("") ...) → anonymous discriminated nest
-                st.next()  # consume NEST_DISCRIM
-                body = _parse_nest_body(st)
-                st.expect(RPAREN)  # close inner paren
-                return SxpbLone({"": body})  # wrap as lone for nest
-            elif after.kind == RPAREN:
-                raise _SxpbSyntaxError("Expected a string segment.", inner.line)
-            else:
-                # ( "" ... ) → anonymous discriminated string
-                val = _parse_string_body(st, discriminated=True)
+            st.next()
+            if st.peek().kind == NEST_DISCRIM:
+                body = _parse_discriminated_nest(st)
                 st.expect(RPAREN)
-                return val
+                return SxpbLone({"": body})
+            if st.peek().kind == RPAREN:
+                raise _SxpbSyntaxError("Expected a string segment.", inner.line)
+            val = _parse_string_body(st, discriminated=True)
+            st.expect(RPAREN)
+            return val
 
         if inner.kind == NEST_DISCRIM:
             # anonymous_discriminated_nest: ( ("") nest_body )
@@ -1316,36 +829,12 @@ def _parse_nest_item(st: _ParserState) -> Any:
         # or: ( subnest_name "" string_body )
         key = _parse_subnest_name(st)
 
-        after_key = st.peek()
-        if after_key.kind == RPAREN:
-            # (key ) — empty nest subfield (key -> None)
-            st.next()
-            return SxpbLone({key: SxpbNest()})
-
-        if after_key.kind == NEST_DISCRIM:
-            # (key ("")) — explicit nest discriminator
-            st.next()
+        if st.peek().kind == STRING_DISCRIM:
+            body = SxpbNest([_parse_discriminated_string(st)])
+        else:
+            if st.peek().kind == NEST_DISCRIM:
+                st.next()
             body = _parse_nest_body(st)
-            st.expect(RPAREN)
-            return SxpbLone({key: body})
-
-        if after_key.kind == STRING_DISCRIM:
-            # (key "" string_body) — discriminated string field
-            st.next()
-            val = _parse_string_body(st, discriminated=True)
-            st.expect(RPAREN)
-            return SxpbLone({key: SxpbNest([val])})
-
-        if after_key.kind == LPAREN:
-            # (key (sub_stuff ...)) — nested nest or subfield
-            body = _parse_nest_body(st)
-            st.expect(RPAREN)
-            if len(body) == 1 and isinstance(body[0], str):
-                return SxpbLone({key: SxpbNest([body[0]])})
-            return SxpbLone({key: body})
-
-        # (key ...) — parse the rest as a nest_body (items until RPAREN)
-        body = _parse_nest_body(st)
         st.expect(RPAREN)
         return SxpbLone({key: body})
 
@@ -1355,52 +844,24 @@ def _parse_nest_item(st: _ParserState) -> Any:
         st.next()
         return ""
 
-    if t.kind == NEST_DISCRIM:
-        # A bare ("") inside a nest body is not a valid nest item;
-        # anonymous nests must be wrapped
-        # like (("") nest_body) or ("" ("") optional_nest_body).
-        return None
-
-    return None
+    raise _SxpbSyntaxError("Nest can only hold nests and strings.", t.line)
 
 
 # ── public API ───────────────────────────────────────────────────────────────
 
 
 def loads(text: str, precise: bool = False) -> Json:
-    """Parse an SxPB string into Python objects.
-
-    Handles multi-expression files (blank-line-separated toplevel expressions).
-    The first expression is conventionally ``(())`` (a header line).
-    Returns a dict if precise=False (converting to plain types),
-    or the raw SxPB types if precise=True.
-    """
+    """Parse one document."""
     tokens = list(_tokenize(text))
     st = _ParserState(tokens)
-
-    # Parse toplevel expressions (multi-expr files: first is usually (()) header)
-    exprs: list[Any] = []
-    while not st.at_end():
-        expr = _parse_start(st)
-        if expr is not None:
-            exprs.append(expr)
-
-    if not exprs:
-        data: Any = SxpbMesg()
-        return cast(Json, data if precise else to_plain_types(data))
-
-    if len(exprs) == 1:
-        data = exprs[0]
-    else:
-        data = exprs[0]
-        for e in exprs:
-            if isinstance(e, (SxpbDict, SxpbMesg)) and len(e) == 0:
-                continue
-            if isinstance(e, SxpbList) and len(e) == 0:
-                continue
-            data = e
-            break
-
+    data = _parse_start(st)
+    if not st.at_end():
+        raise _SxpbSyntaxError(
+            "Found an unexpected character ')'.\n\n"
+            "Expected one of the following:\n"
+            "  - an opening parenthesis `(`\n",
+            st.peek().line,
+        )
     if not precise:
         return to_plain_types(data)
     return data
