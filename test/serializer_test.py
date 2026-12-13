@@ -371,6 +371,7 @@ def test_string_whitespace_roundtrip(indent):
         "control_whitespace": "a\tb\nc\vd\fe\rf",
     }
     data["array"] = list(data.values())
+    data["\u00a0"] = sxpb.Nest(["\u2028"])
     assert sxpb.loads(sxpb.dumps(data, indent=indent), precise=True) == data
 
 

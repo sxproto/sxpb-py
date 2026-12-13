@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Union
 
-import lark
 from lark import Lark, Token, Transformer, v_args
 from lark.exceptions import LarkError
 
@@ -13,7 +12,6 @@ from sxpb.jsonutil import to_plain_types
 from sxpb.types import SxpbDict, SxpbList, SxpbLone, SxpbMany, SxpbMesg, SxpbNest
 
 GRAMMAR = (Path(__file__).parent / "grammar.lark").read_text()
-LARK_GRAMMAR_PATH = str(Path(str(lark.__file__)).parent / "grammars")
 NUM_INT = re.compile(r"^[+-]?\d+$")
 NUM_FLOAT = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
 BARE_ATOM = re.compile(
@@ -576,7 +574,7 @@ class SexpTransformer(Transformer):
         return SxpbLone({key: SxpbNest([content])})
 
 
-sxpb_parser = Lark(GRAMMAR, start="start", import_paths=[LARK_GRAMMAR_PATH])
+sxpb_parser = Lark(GRAMMAR, start="start")
 
 
 def loads(text: str, precise: bool = False) -> Json:

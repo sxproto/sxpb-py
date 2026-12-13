@@ -10,6 +10,7 @@ from sxpb import parse as hand_parse
 CONTENT_DIR = Path(__file__).parent / "content"
 
 VALID_SOURCES = [
+    '(\u00a0) (n ("") \u2028) (a (\v(\f))\v1)',
     "",
     "(a 1) (b +true)",
     "(a 1e6)",
@@ -55,6 +56,7 @@ VALID_SOURCES = [
 ]
 
 INVALID_SOURCES = [
+    "(x (\u00a0()) 1)",
     "(missing right parenthesis",
     "(extra right parenthesis))",
     '("" value)',

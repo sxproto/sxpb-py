@@ -21,6 +21,7 @@ class _Token:
 
 _NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 _HORIZONTAL_WHITESPACE = " \t\v\f"
+_WHITESPACE = _HORIZONTAL_WHITESPACE + "\r\n"
 
 
 def _location(text: str, offset: int) -> str:
@@ -89,16 +90,16 @@ def _tokenize(text: str) -> list[_Token]:
         elif char == ")":
             i += 1
             tokens.append(_Token("RPAR", char, start))
-        elif char.isspace():
+        elif char in _WHITESPACE:
             i += 1
-            while i < len(text) and text[i].isspace():
+            while i < len(text) and text[i] in _WHITESPACE:
                 i += 1
             tokens.append(_Token("WS", text[start:i], start))
         else:
             i += 1
             while i < len(text):
                 char = text[i]
-                if char.isspace() or char in '();"':
+                if char in _WHITESPACE or char in '();"':
                     break
                 i += 1
             tokens.append(_Token("ATOM", text[start:i], start))

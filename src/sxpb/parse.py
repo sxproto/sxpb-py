@@ -58,9 +58,9 @@ END = "END"  # end of input
 
 # Pre-compiled patterns for the tokenizer
 _RE_NUMBER = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
-_RE_LIST_DISCRIM = re.compile(r"\(\s*\(\s*\)\s*\)")
-_RE_NEST_DISCRIM = re.compile(r'\(\s*""\s*\)')
-_RE_DICT_DISCRIM = re.compile(r"\(\s*\)")
+_RE_LIST_DISCRIM = re.compile(r"\(\s*\(\s*\)\s*\)", re.ASCII)
+_RE_NEST_DISCRIM = re.compile(r'\(\s*""\s*\)', re.ASCII)
+_RE_DICT_DISCRIM = re.compile(r"\(\s*\)", re.ASCII)
 # Keep this prefix logic in parity with Fildesh's has_sxpb_bare_prefix().
 _RE_BARE = re.compile(
     r"^(--[^ \t\n\v\f\r;\"()]*|\.\.[^ \t\n\v\f\r;\"()]*|-|\.|"

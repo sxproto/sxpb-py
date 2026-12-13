@@ -190,7 +190,7 @@ def _serialize_anonymous_nest_entry(
         return '("" (""))'
     if indent > 0:
         if "\n" not in body:
-            return f'("" ("") {body.lstrip()})'
+            return f'("" ("") {body.lstrip(" ")})'
         return f'("" ("")\n{body}\n{pad})'
     return f'("" ("") {body})'
 
@@ -247,7 +247,7 @@ def _serialize_nest_body(nest: SxpbNest, indent: int, level: int) -> str:
 
                     if indent > 0:
                         if "\n" not in body:
-                            formatted_entry = f"({key_atom} {body.lstrip()})"
+                            formatted_entry = f"({key_atom} {body.lstrip(' ')})"
                         else:
                             formatted_entry = f"({key_atom}\n{body}\n{pad})"
                     else:
@@ -353,7 +353,7 @@ def _serialize_field_body(value: Any, indent: int, level: int) -> str:
             if not body:
                 return ' ("")'
             if "\n" not in body:
-                return f' ("") {body.lstrip()}'
+                return f' ("") {body.lstrip(" ")}'
             return f' ("")\n{body}\n{pad}'
         return f' ("") {body}' if body else ' ("")'
 

@@ -71,9 +71,9 @@ append_item: any_field
 
 # Type discriminators: (), (()), (""), ""
 # We tolerate accidental blank space but not comments.
-DICT_DISCRIM: /\(\s*\)/
-LIST_DISCRIM: /\(\s*\(\s*\)\s*\)/
-NEST_DISCRIM: /\(\s*""\s*\)/
+DICT_DISCRIM: "(" WS? ")"
+LIST_DISCRIM: "(" WS? DICT_DISCRIM WS? ")"
+NEST_DISCRIM: "(" WS? STRING_DISCRIM WS? ")"
 STRING_DISCRIM: /""(?!")/
 
 # Literals end at an atom boundary: (?![^ \t\n\v\f\r;"()])
@@ -94,7 +94,7 @@ MULTILINE_STRING: /"""(.|\n)*?"""/
 
 LISP_COMMENT: ";" /[^\n]*/
 
-%import common.WS
+WS: /[ \t\n\v\f\r]+/
 
 %ignore WS
 %ignore LISP_COMMENT
