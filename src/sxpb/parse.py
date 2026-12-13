@@ -157,7 +157,10 @@ def _decode_quoted_content(content: str) -> str:
                 and end + 6 <= len(content)
             ):
                 end += 6
-            result.append(json.loads(f'"{content[i:end]}"'))
+            decoded = json.loads(f'"{content[i:end]}"')
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in decoded):
+                raise ValueError("Unpaired Unicode surrogate")
+            result.append(decoded)
             i = end
             continue
         raise ValueError(f"Unknown escape sequence: \\{escaped}")
@@ -259,6 +262,8 @@ def _tokenize(text: str):
             start = pos
             while pos < n and text[pos] != '"':
                 if text[pos] == "\\" and pos + 1 < n:
+                    if text[pos + 1] == "\n":
+                        line += 1
                     pos += 2  # skip escape sequence
                 else:
                     if text[pos] == "\n":
@@ -672,6 +677,8 @@ def _parse_message_array_item(st: _ParserState, result: SxpbList) -> None:
     elif t.kind == LPAREN:
         st.next()
         t2 = st.peek()
+        if st.peek_ahead().kind == RPAREN:
+            raise _SxpbSyntaxError("Expected an anonymous item body.", t.line)
         if t2.kind == DICT_DISCRIM:
             # anonymous_discriminated_message: ( () message_body )
             st.next()  # consume DICT_DISCRIM
@@ -818,6 +825,11 @@ def _parse_list_item(
     if t.kind == LPAREN:
         st.next()
         inner = st.peek()
+        if (
+            inner.kind in (DICT_DISCRIM, STRING_DISCRIM)
+            and st.peek_ahead().kind == RPAREN
+        ):
+            raise _SxpbSyntaxError("Expected an anonymous item body.", t.line)
         if inner.kind == DICT_DISCRIM:
             # anonymous_discriminated_message: ( () message_body )
             st.next()
@@ -1110,7 +1122,7 @@ def _parse_any_field_content(st: _ParserState) -> tuple[str, Any] | None:
 def _parse_field_name(st: _ParserState) -> str:
     """field_name: BARE | NONEMPTY_ESCAPED_STRING."""
     t = st.next()
-    if t.kind in (BARE, QUOTED_STRING):
+    if t.kind in (BARE, QUOTED_STRING) and t.value:
         return str(t.value)
     if t.kind == STRING_DISCRIM:
         raise _SxpbSyntaxError("Found an unexpected character '\"'.", t.line)
@@ -1134,31 +1146,6 @@ def _parse_field_value(st: _ParserState) -> Any:
         return SxpbMesg()
 
     if t.kind == LPAREN:
-        # Peek at token AFTER LPAREN to identify the value type without consuming.
-        inner = st.peek_ahead(1)
-
-        if inner.kind == DICT_DISCRIM:
-            st.next()  # consume LPAREN
-            st.next()  # consume DICT_DISCRIM
-            # Parse message_body (fields), stop before outer RPAREN
-            return SxpbDict(_parse_message_body(st, allow_empty=True))
-
-        if inner.kind == NEST_DISCRIM:
-            st.next()  # consume LPAREN, leaving NEST_DISCRIM
-            return _parse_discriminated_nest(st)
-
-        if inner.kind == RPAREN:
-            st.next()  # consume LPAREN
-            st.next()  # consume RPAREN → empty dict "()"
-            return SxpbDict()
-
-        if inner.kind == STRING_DISCRIM:
-            st.next()  # consume LPAREN
-            return _parse_discriminated_string(st)
-
-        # Regular nested value: message_body (field* container).
-        # Don't consume LPAREN — _parse_message_body calls _parse_any_field
-        # which consumes the LPAREN and matching RPAREN.
         return _parse_message_body(st, allow_empty=True)
 
     if t.kind == NUMBER:
@@ -1251,7 +1238,7 @@ def _parse_nest_body(st: _ParserState) -> SxpbNest:
 def _parse_subnest_name(st: _ParserState) -> str:
     """Parse a subnest name without scalar conversion."""
     t = st.next()
-    if t.kind in (QUOTED_STRING, MULTILINE_STRING):
+    if t.kind in (QUOTED_STRING, MULTILINE_STRING) and t.value:
         return t.value
     if t.kind not in (BARE, PLAIN, NUMBER, BOOLEAN):
         raise _SxpbSyntaxError(
@@ -1305,9 +1292,7 @@ def _parse_nest_item(st: _ParserState) -> Any:
                 st.expect(RPAREN)  # close inner paren
                 return SxpbLone({"": body})  # wrap as lone for nest
             elif after.kind == RPAREN:
-                # ("" ) — just an empty string discriminator
-                st.next()  # consume RPAREN
-                return ""
+                raise _SxpbSyntaxError("Expected a string segment.", inner.line)
             else:
                 # ( "" ... ) → anonymous discriminated string
                 val = _parse_string_body(st, discriminated=True)

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Union
 
 from lark import Lark, Transformer, v_args
-from lark.exceptions import LarkError
+from lark.exceptions import LarkError, VisitError
 
 from sxpb.exceptions import SxpbParseError
 from sxpb.jsonutil import to_plain_types
@@ -77,6 +77,13 @@ _SIMPLE_ESCAPE_VALUES = {
 
 
 def _decode_quoted_content(content: str) -> str:
+    try:
+        return _decode_segments(content)
+    except ValueError as exc:
+        raise SxpbParseError(str(exc)) from exc
+
+
+def _decode_segments(content: str) -> str:
     result: list[str] = []
     i = 0
     while i < len(content):
@@ -111,7 +118,9 @@ def _decode_quoted_content(content: str) -> str:
                 and end + 6 <= len(content)
             ):
                 end += 6
-            result.append(json.loads(f'"{content[i:end]}"'))
+            decoded = json.loads(f'"{content[i:end]}"')
+            decoded.encode("utf-8")
+            result.append(decoded)
             i = end
             continue
         raise ValueError(f"Unknown escape sequence: \\{escaped}")
@@ -264,14 +273,12 @@ class SexpTransformer(Transformer):
         return _decode_quoted_content(s.value[3:-3])
 
     @v_args(inline=True)
-    def field_name(self, a):
-        if isinstance(a, UnquotedString):
-            return str(a)
-        return a
+    def field_name(self, name):
+        if not name:
+            raise SxpbParseError("Empty name.")
+        return str(name)
 
-    @v_args(inline=True)
-    def subnest_name(self, name):
-        return name
+    subnest_name = field_name
 
     def string_body(self, atoms):
         string_parts = []
@@ -404,6 +411,8 @@ def loads(text: str, precise: bool = False) -> Json:
     try:
         tree = sxpb_parser.parse(text)
         data = SexpTransformer().transform(tree)
+    except VisitError as error:
+        raise error.orig_exc from error
     except LarkError as e:
         raise SxpbParseError(_format_lark_error(e, text)) from e
     if not precise:

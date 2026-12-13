@@ -57,6 +57,11 @@ VALID_SOURCES = [
 
 INVALID_SOURCES = [
     "(x (\u00a0()) 1)",
+    '("\\\n" 1)',
+    '(n ("") ("\r" hi))',
+    r'(x "\ud800")',
+    "(a (()))((+. a) (()) (();comment\n))",
+    '(n ("") ("";comment\n))',
     "(missing right parenthesis",
     "(extra right parenthesis))",
     '("" value)',
@@ -68,6 +73,7 @@ INVALID_SOURCES = [
     "(outer (a 1) () (b 2))",
     "(a ((()) 1)",
     "(a ((()) 1))",
+    '(a ((""))',
     '("") (x (()) y)',
     '("") (glasses (()) (() (material (()) brass)))',
     '(value "unterminated)',
