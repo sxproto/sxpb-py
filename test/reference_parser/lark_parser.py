@@ -248,7 +248,7 @@ def _resolve_edit_key(parent, step):
             raise SxpbParseError("Index out of range.")
         return step
     if isinstance(parent, SxpbNest):
-        return _subnest_index(parent, step)
+        return _nest_index(parent, step)
     if not isinstance(parent, (SxpbMesg, SxpbDict)):
         raise SxpbParseError("Expected a message, dict, or nest for a name.")
     if step not in parent:
@@ -269,12 +269,14 @@ def _resolve_edit_slot(parent, keypath):
     return parent, _resolve_edit_key(parent, keypath[-1])
 
 
-def _subnest_index(nest, key):
+def _nest_index(nest, key):
     matches = [
-        i for i, item in enumerate(nest) if isinstance(item, SxpbLone) and key in item
+        i
+        for i, item in enumerate(nest)
+        if item == key or (isinstance(item, SxpbLone) and key in item)
     ]
     if len(matches) != 1:
-        raise SxpbParseError("Expected exactly one matching subnest.")
+        raise SxpbParseError("Expected exactly one matching nest entry.")
     return matches[0]
 
 
@@ -432,8 +434,10 @@ class SexpTransformer(Transformer):
         if isinstance(parent, SxpbNest):
             if isinstance(step, int):
                 parent[key] = parse_as("nest_item")
+            elif operation.source:
+                parent[key] = SxpbLone({step: parse_as("discriminated_nest")})
             else:
-                parent[key][step] = parse_as("discriminated_nest")
+                parent[key] = step
         elif isinstance(target, SxpbMesg):
             parent[key] = parse_as("message_body")
         elif isinstance(parent, SxpbList) or key == "":

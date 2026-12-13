@@ -880,13 +880,13 @@ def test_invalid_intermediate_edit_steps_fail_parse(parse_module, source):
 @pytest.mark.parametrize(
     "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
 )
-def test_delete_named_subnests_preserves_order_and_anonymous_strings(parse_module):
+def test_index_disambiguates_a_leaf_and_subnest_with_the_same_name(parse_module):
     source = """(goblin (hideout ("")
  (entrance "" behind the bakery)
  password
  (password "" the rats are on strike)
  (door (password "" open sesame) (color blue))))
-((-. goblin hideout password))
+((-. goblin hideout +2))
 ((-. goblin hideout door password))"""
     assert parse_module.loads(source, precise=True) == {
         "goblin": {
@@ -900,14 +900,34 @@ def test_delete_named_subnests_preserves_order_and_anonymous_strings(parse_modul
 
 
 @pytest.mark.parametrize(
+    "parse_module", [lark_parser, hand_parse], ids=["lark", "hand"]
+)
+def test_named_nest_entries_can_gain_or_lose_a_body(parse_module):
+    source = """(notes ("") sunlight (sky blue) ("" in shadow) (cloud gray))
+((+- notes sunlight) ("") warm)
+((+. notes sunlight) ("") soft)
+((-. notes "in shadow"))
+((+- notes sky))
+((+- notes cloud) (""))"""
+    expected = '(notes ("") (sunlight warm soft) sky (cloud))'
+    assert _type_snapshot(parse_module.loads(source, precise=True)) == _type_snapshot(
+        parse_module.loads(expected, precise=True)
+    )
+
+
+@pytest.mark.parametrize(
     "source",
     [
-        '(posts ("") guard)((-. posts guard))',
+        '(posts ("") guard guard)((-. posts guard))',
+        '(posts ("") guard (guard east))((-. posts guard))',
+        '(posts ("") guard (guard east))((-. posts guard +0))',
         '(posts ("") (guard east) (guard east))((-. posts guard))',
         '(hideout ("") (door (password first)) (door (color blue)))((-. hideout door password))',
     ],
     ids=[
-        "anonymous-string-only",
+        "duplicate-leaves",
+        "mixed-final-name",
+        "mixed-intermediate-name",
         "ambiguous-final-name",
         "ambiguous-intermediate-name",
     ],

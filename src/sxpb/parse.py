@@ -640,7 +640,7 @@ def _resolve_edit_key(parent: Any, step: str | int, line: int) -> str | int:
             raise _SxpbSyntaxError(f"Index +{step} out of range.", line)
         return step
     if isinstance(parent, SxpbNest):
-        return _subnest_index(parent, step, line)
+        return _nest_index(parent, step, line)
     if not isinstance(parent, (SxpbMesg, SxpbDict)):
         raise _SxpbSyntaxError("Expected a message, dict, or nest for a name.", line)
     if step not in parent:
@@ -678,8 +678,10 @@ def _parse_edit_field(st: _ParserState, parent: Any) -> None:
         if isinstance(parent, SxpbNest):
             if isinstance(step, int):
                 parent[key] = _parse_nest_item(st)
+            elif st.peek().kind == RPAREN:
+                parent[key] = step
             else:
-                parent[key][step] = _parse_discriminated_nest(st)
+                parent[key] = SxpbLone({step: _parse_discriminated_nest(st)})
         elif (isinstance(parent, SxpbList) or key == "") and not isinstance(
             target, SxpbMesg
         ):
@@ -731,15 +733,17 @@ def _parse_numeric_edit(
     return result
 
 
-def _subnest_index(nest: SxpbNest, key: str, line: int) -> int:
+def _nest_index(nest: SxpbNest, key: str, line: int) -> int:
     found = None
-    for i, item in enumerate(nest):
-        if isinstance(item, SxpbLone) and key in item:
+    for i, (name, _) in enumerate(nest.pairs()):
+        if name == key:
             if found is not None:
-                raise _SxpbSyntaxError(f"Ambiguous subnest name {key!r}.", line)
+                raise _SxpbSyntaxError(
+                    f"Ambiguous nest entry {key!r}. Use an index.", line
+                )
             found = i
     if found is None:
-        raise _SxpbSyntaxError(f"Unknown subnest name {key!r}.", line)
+        raise _SxpbSyntaxError(f"Unknown nest entry {key!r}.", line)
     return found
 
 

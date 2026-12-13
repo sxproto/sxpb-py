@@ -52,8 +52,14 @@ For a lossless round trip, keep a named entry first in a top-level manyof.
 If the first entry becomes anonymous, the printer names it `value`.
 An empty manyof prints as an empty array.
 
-In a nest, a name selects a unique subnest.
+In a nest, a name matches both string leaves and named subnests.
+For example, `((-. "late shift"))` removes the unique leaf or subnest named `late shift`.
+If more than one entry matches, use an index.
 Indices count every entry, including empty strings.
+
+A named assignment keeps the name and replaces its body.
+`((+- mood) ("") calm)` turns the leaf `mood` into `(mood calm)`.
+`((+- mood) (""))` leaves an empty subnest `(mood)`, while `((+- mood))` leaves just the string `mood`.
 
 ```sxpb
 ("")
